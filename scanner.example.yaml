@@ -1,0 +1,12 @@
+ai:
+  enabled: true
+  base_url: http://127.0.0.1:11434/v1
+  model: auto
+  api_key_env: DOCVIEWER_AI_KEY
+  temperature: 0
+  timeout: 120
+  retries: 2
+  max_context_chars: 24000
+  max_requests: 100
+  cache_responses: true
+  allow_remote: false

@@ -1,0 +1,10 @@
+schema_version: 1
+id: analytics
+name: Report Service
+domain: Аналитика
+owner: Data
+description: Формирует отчёты по заказам.
+databases:
+  - id: orders-db
+    tables:
+      - {name: orders, access: [read]}

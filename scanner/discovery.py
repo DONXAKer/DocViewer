@@ -1,0 +1,359 @@
+import json
+import os
+import re
+import tomllib
+from collections import defaultdict
+from pathlib import Path
+
+import yaml
+
+from app.format import OUTPUT
+
+from .common import SECRET, clean, slug
+
+IGNORE = {
+    ".git",
+    ".idea",
+    ".gradle",
+    ".next",
+    ".venv",
+    "venv",
+    "vendor",
+    "node_modules",
+    "dist",
+    "build",
+    "coverage",
+    "out",
+    "target",
+    "bin",
+    "obj",
+    "test",
+    "tests",
+    "__tests__",
+    "__pycache__",
+    "generated",
+    "generated-sources",
+    OUTPUT,
+    "fixtures",
+    "mocks",
+    "examples",
+    "samples",
+    "site-packages",
+}
+MARKERS = {
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "package.json",
+    "pyproject.toml",
+    "requirements.txt",
+    "setup.py",
+    "Pipfile",
+    "Dockerfile",
+    "go.mod",
+    "Cargo.toml",
+    "composer.json",
+    "Gemfile",
+}
+SUFFIX = {
+    ".java",
+    ".kt",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".mjs",
+    ".cjs",
+    ".py",
+    ".sql",
+    ".prisma",
+    ".xml",
+    ".yaml",
+    ".yml",
+    ".properties",
+    ".toml",
+    ".json",
+    ".puml",
+    ".proto",
+    ".conf",
+    ".csproj",
+    ".go",
+    ".cs",
+    ".php",
+    ".rs",
+    ".rb",
+    ".graphql",
+}
+KAFKA_BROKERS = re.compile(r"(?i)kafka.*(?:servers|brokers)$")
+COMPOSE = {"compose", "docker-compose"}
+ENTRY = re.compile(
+    r"@SpringBootApplication|runApplication<|SpringApplication\.run|\b(?:FastAPI|Flask)\s*\(|DJANGO_SETTINGS_MODULE|NestFactory\.create|\bexpress\s*\(|\b(?:app|server)\.listen\("
+)
+
+
+def files(root, exclude, warnings):
+    for base, dirs, names in os.walk(root):
+        folder = Path(base)
+        dirs[:] = sorted(
+            d
+            for d in dirs
+            if not d.startswith(".")
+            and d not in IGNORE
+            and not (folder / d).is_symlink()
+            and (folder / d) not in exclude
+            and not (folder / d / ".docviewer-scan").exists()
+        )
+        for name in sorted(names):
+            p = folder / name
+            if name.startswith(".") and name not in {".env.example", ".env.sample"}:
+                continue
+            if (
+                name not in MARKERS | {"README.md", ".env.example", ".env.sample"}
+                and p.suffix not in SUFFIX
+            ):
+                continue
+            if (
+                p.is_symlink()
+                or not p.is_file()
+                or SECRET.search(name)
+                or re.search(
+                    r"(?:\.min\.|\.test\.|\.spec\.|Test\.|_test\.|^test_|lock\.json|\.d\.ts$)",
+                    name,
+                )
+            ):
+                continue
+            try:
+                if p.stat().st_size > 4 * 1024**2:
+                    warnings.append(f"{p.relative_to(root)} — больше 4 МиБ")
+                    continue
+                text = p.read_text(encoding="utf-8-sig")
+                if "\x00" not in text:
+                    yield p.relative_to(root), text
+            except (OSError, UnicodeError):
+                warnings.append(f"{p.relative_to(root)} — не удалось прочитать")
+
+
+def flatten(obj, prefix=""):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from flatten(v, (prefix + "." + str(k)).strip("."))
+    elif isinstance(obj, list):
+        if KAFKA_BROKERS.search(prefix) and all(isinstance(v, str) for v in obj):
+            if obj and not SECRET.search(prefix):
+                yield prefix, ",".join(obj)
+            return
+        for i, v in enumerate(obj):
+            yield from flatten(v, f"{prefix}.{i}")
+    elif obj is not None and not SECRET.search(prefix):
+        yield prefix, str(obj)
+
+
+def configs(path, text, profile):
+    if path.name.startswith("application-") and path.stem != "application-" + profile:
+        return
+    if path.suffix in (".yml", ".yaml"):
+        if re.search(r"(?:^|\s)\*[a-zA-Z_]", text):
+            raise ValueError()
+        for data in yaml.safe_load_all(text):
+            if not isinstance(data, dict):
+                continue
+            flat = dict(flatten(data))
+            active = flat.get("spring.config.activate.on-profile") or flat.get(
+                "spring.profiles"
+            )
+            if active and profile not in active.split(","):
+                continue
+            yield data, flat
+    elif path.suffix == ".properties" or path.name.startswith(".env."):
+        yield {}, dict(re.findall(r"(?m)^\s*([\w.-]+)\s*[:=]\s*([^\n]*)", text))
+    elif path.suffix == ".json" and path.name != "package.json":
+        data = json.loads(text)
+        if isinstance(data, dict):
+            yield data, dict(flatten(data))
+    elif path.suffix == ".toml" and path.name != "pyproject.toml":
+        yield {}, dict(flatten(tomllib.loads(text)))
+
+
+def scan_config(sources, profile, warnings):
+    config = defaultdict(dict)
+    compose = defaultdict(dict)
+    container_names = set()
+    contracts = defaultdict(list)
+    for path in sorted(
+        sources, key=lambda p: (p.stem == "application-" + profile, str(p))
+    ):
+        try:
+            for data, flat in configs(path, sources[path], profile):
+                if "openapi" in data or "swagger" in data or "asyncapi" in data:
+                    for url, ops in (data.get("paths") or {}).items():
+                        for op in ops:
+                            if op.lower() in ("get", "put", "post", "patch", "delete"):
+                                contracts[path].append(op.upper() + " " + url)
+                    for channel in data.get("channels") or {}:
+                        contracts[path].append("channel " + channel)
+                    continue
+                if path.stem in COMPOSE or (
+                    "services" in data and path.stem.startswith("docker-compose")
+                ):
+                    for name, spec in (data.get("services") or {}).items():
+                        if not isinstance(spec, dict):
+                            continue
+                        container = spec.get("container_name")
+                        if isinstance(container, str) and re.fullmatch(
+                            r"[\w.-]+", container
+                        ):
+                            container_names.add((slug(name), slug(container)))
+                        build = spec.get("build")
+                        if isinstance(build, dict):
+                            build = build.get("context", ".")
+                        if not isinstance(build, str):
+                            continue
+                        rel = Path(os.path.normpath(path.parent / build))
+                        if rel.is_absolute() or ".." in rel.parts:
+                            continue
+                        env = spec.get("environment") or {}
+                        if isinstance(env, list):
+                            env = dict(x.split("=", 1) for x in env if "=" in x)
+                        compose[rel][str(name)] = (env, path)
+                    continue
+                if data.get("kind") in ("Deployment", "StatefulSet"):
+                    name = flat.get("metadata.name")
+                    if name:
+                        env = {
+                            v: flat.get(k[:-4] + "value", "")
+                            for k, v in flat.items()
+                            if ".env." in k and k.endswith(".name")
+                        }
+                        compose[path.parent / name].setdefault(name, (env, path))
+                    continue
+                if "databaseChangeLog" not in data and not data.get("kind"):
+                    config[path].update(flat)
+        except (ValueError, TypeError, yaml.YAMLError, RecursionError, AttributeError):
+            warnings.append(f"{path} — конфигурация разобрана не полностью")
+    return config, compose, contracts, container_names
+
+
+def discover(sources, compose, root, warnings):
+    markers = {p.parent for p in sources if p.name in MARKERS or p.suffix == ".csproj"}
+    explicit = {d for d in compose if any(p.is_relative_to(d) for p in sources)}
+    candidates = markers | explicit
+    runnable = set(explicit)
+    for p, t in sources.items():
+        if p.suffix not in {
+            ".java",
+            ".kt",
+            ".py",
+            ".ts",
+            ".js",
+            ".mjs",
+            ".cjs",
+        } or not ENTRY.search(t):
+            continue
+        parent = next((x for x in p.parents if x in candidates), None)
+        if parent is None:
+            parent = (
+                Path(*p.parts[: p.parts.index("src")]) if "src" in p.parts else p.parent
+            )
+        runnable.add(parent)
+    for p, t in sources.items():
+        if p.name == "Dockerfile" and p.parent in markers:
+            runnable.add(p.parent)
+        if p.name == "package.json" and re.search(r'"(?:start|dev)"\s*:', t):
+            runnable.add(p.parent)
+    for d in markers:
+        if not any(
+            d.is_relative_to(a) or a.is_relative_to(d)
+            for a in runnable | {x for x in markers if x != d and x.is_relative_to(d)}
+        ) and any(
+            p.is_relative_to(d) and p.suffix in SUFFIX - {".json", ".toml", ".xml"}
+            for p in sources
+        ):
+            runnable.add(d)
+    if not runnable and any(p.suffix in (".sql", ".puml", ".prisma") for p in sources):
+        runnable.add(Path("."))
+    if not runnable and any(
+        p.suffix
+        in (".java", ".kt", ".py", ".ts", ".js", ".go", ".rs", ".cs", ".php", ".rb")
+        for p in sources
+    ):
+        runnable.add(Path("."))
+    if not runnable:
+        raise ValueError("Не найдено приложений или схем БД")
+    groups = {d: {} for d in sorted(runnable)}
+    for p, t in sources.items():
+        owner = next((d for d in p.parents if d in groups), None)
+        if owner is not None:
+            groups[owner][p] = t
+    return groups
+
+
+def identity(path, files, cfg, deployment, root):
+    name = cfg.get("spring.application.name") or cfg.get("SPRING_APPLICATION_NAME")
+    name = name or deployment
+    try:
+        if not name and path / "package.json" in files:
+            name = json.loads(files[path / "package.json"]).get("name")
+        if not name and path / "pyproject.toml" in files:
+            meta = tomllib.loads(files[path / "pyproject.toml"])
+            name = meta.get("project", {}).get("name") or meta.get("tool", {}).get(
+                "poetry", {}
+            ).get("name")
+        if not name and path / "pom.xml" in files:
+            pom = re.sub(
+                r"<parent>.*?</parent>", "", files[path / "pom.xml"], flags=re.DOTALL
+            )
+            m = re.search(r"<artifactId>([^<]+)", pom)
+            if m:
+                name = m[1]
+    except (ValueError, AttributeError):
+        pass
+    if not name or "$" in str(name) or SECRET.search(str(name)):
+        name = path.name or root.name
+    languages = {
+        ".py": "Python",
+        ".java": "Java",
+        ".kt": "Kotlin",
+        ".ts": "TypeScript",
+        ".tsx": "TypeScript",
+        ".js": "JavaScript",
+        ".jsx": "JavaScript",
+        ".go": "Go",
+        ".cs": "C#",
+        ".php": "PHP",
+        ".rs": "Rust",
+        ".rb": "Ruby",
+    }
+    langs = sorted({languages[p.suffix] for p in files if p.suffix in languages})
+    frameworks = {
+        "Spring Boot": "spring-boot|SpringBootApplication",
+        "FastAPI": "fastapi",
+        "Django": "django",
+        "Flask": "flask",
+        "NestJS": "@nestjs",
+        "Express": r"\bexpress\b",
+        "Prisma": "prisma",
+        "SQLAlchemy": "sqlalchemy",
+        "TypeORM": "typeorm",
+        "Sequelize": "sequelize",
+    }
+    tech = {
+        "language": ", ".join(langs),
+        "framework": ", ".join(
+            k
+            for k, v in frameworks.items()
+            if any(
+                re.search(v, t, re.IGNORECASE)
+                for p, t in files.items()
+                if p.name in MARKERS
+                or (
+                    p.suffix in languages
+                    and re.search(
+                        r"(?m)^(?:from|import|const|require) .*(?:" + v + ")",
+                        t,
+                        re.IGNORECASE,
+                    )
+                )
+            )
+        ),
+    }
+    return slug(name), clean(name), {k: v for k, v in tech.items() if v}

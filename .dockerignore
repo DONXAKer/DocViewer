@@ -1,0 +1,12 @@
+*
+!web/
+!app/
+!scanner/
+!migrations/
+!examples/
+!requirements.txt
+!alembic.ini
+web/node_modules
+web/dist
+**/__pycache__
+!requirements-scanner.txt

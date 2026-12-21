@@ -1,0 +1,25 @@
+' schema_version: 1
+@startuml
+entity "orders" as orders {
+  * id : UUID <<PK>>
+  --
+  * user_id : UUID
+  * status : VARCHAR(50)
+  * total_amount : DECIMAL(19,2)
+  * created_at : TIMESTAMP
+}
+entity order_items {
+  * id : UUID <<PK>>
+  * order_id : UUID <<FK>>
+  * product_id : UUID
+  * quantity : INTEGER
+}
+entity order_history {
+  * id : UUID <<PK>>
+  * order_id : UUID
+  * status : VARCHAR(50)
+  * changed_at : TIMESTAMP
+}
+orders ||--|{ order_items : содержит
+orders ||..o{ order_history : [ORM] order_id
+@enduml

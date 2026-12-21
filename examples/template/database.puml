@@ -1,0 +1,8 @@
+' schema_version: 1
+@startuml
+entity products {
+  * id : UUID <<PK>>
+  --
+  * title : VARCHAR(100)
+}
+@enduml

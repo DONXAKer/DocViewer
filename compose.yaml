@@ -1,0 +1,46 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: docviewer
+      POSTGRES_USER: docviewer
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-docviewer}
+    volumes:
+      - catalog:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U docviewer -d docviewer"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  app:
+    build: .
+    volumes:
+      - "${DOCVIEWER_PROJECTS:-.}:/projects:rw"
+      - scanner-data:/root/.docviewer-scanner
+    ports:
+      - "127.0.0.1:${DOCVIEWER_PORT:-8765}:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import json, sys
+          from urllib.request import urlopen
+          url = 'http://127.0.0.1:8000/'
+          page = urlopen(url, timeout=2).read()
+          catalog = json.load(urlopen(url + 'api/catalog', timeout=2))
+          sys.exit(0 if b'<title>DocViewer' in page and 'nodes' in catalog else 1)
+      interval: 5s
+      timeout: 5s
+      start_period: 10s
+      retries: 12
+    environment:
+      DATABASE_URL: postgresql+psycopg://docviewer:${DB_PASSWORD:-docviewer}@db/docviewer
+      DOCVIEWER_PROJECTS: /projects
+    depends_on:
+      db:
+        condition: service_healthy
+volumes:
+  catalog:
+  scanner-data:

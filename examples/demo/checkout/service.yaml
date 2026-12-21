@@ -1,0 +1,8 @@
+schema_version: 1
+id: checkout
+name: Checkout API
+domain: Продажи
+owner: Checkout
+description: Принимает заказы из интернет-магазина.
+dependencies:
+  - {service: orders, protocol: REST, endpoint: POST /orders}

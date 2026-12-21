@@ -1,0 +1,15 @@
+schema_version: 1
+id: my-service
+name: Мой сервис
+domain: Каталог
+owner: Команда
+description: Описание сервиса
+databases:
+  - id: catalog-db
+    engine: PostgreSQL
+    owner: true
+    schema: public
+    diagram: database.puml
+    tables:
+      - name: products
+        access: [read, write]

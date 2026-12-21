@@ -1,0 +1,8 @@
+schema_version: 1
+id: notifications
+name: Notification Service
+domain: Коммуникации
+owner: Messaging
+messaging:
+  consume:
+    - {broker: rabbitmq, queue: receipts, event: ReceiptReady}

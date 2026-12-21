@@ -1,0 +1,152 @@
+import {
+  Boxes,
+  Database,
+  Table2,
+  Globe,
+  Radio,
+  Layers,
+  ListOrdered,
+  Braces,
+} from "lucide-react";
+export const kinds = {
+  service: ["Сервисы", Boxes, "#2665bf"],
+  db: ["Базы данных", Database, "#087a69"],
+  table: ["Таблицы", Table2, "#087a69"],
+  cache: ["Кеши", Layers, "#be5043"],
+  topic: ["Топики", Radio, "#a56507"],
+  queue: ["Очереди", ListOrdered, "#a56507"],
+  external: ["Внешние API", Globe, "#7255b5"],
+  domain: ["Домены", Braces, "#2665bf"],
+} as const;
+export type Kind = keyof typeof kinds;
+type Column = { name: string; keys: string[]; type: string; mandatory: boolean };
+export type Item = {
+  id: string;
+  kind: Kind;
+  name: string;
+  domain?: string;
+  owner?: string;
+  description?: string;
+  endpoints?: string[];
+  schedules?: { name: string; schedule: string; zone: string; source: string }[];
+  missing?: boolean;
+  repository?: string;
+  technology?: Record<string, string>;
+  engine?: string;
+  broker?: string;
+  db?: string;
+  schema?: string;
+  fields?: Column[];
+  definitions?: {
+    service: string;
+    origin: "migration" | "orm" | "diagram";
+    source: string;
+    count: number;
+  }[];
+  differences?: {
+    name: string;
+    conflicting: boolean;
+    values: (Column & { definition: number })[];
+  }[];
+  markdown?: string;
+  diagrams?: Record<string, string>;
+};
+export type Link = {
+  source: string;
+  target: string;
+  kind: string;
+  label: string;
+  endpoint?: string;
+  description?: string;
+  key?: string;
+  ttl?: number;
+  cardinality?: string;
+  relationType?: "orm" | "logical";
+  owner?: boolean;
+  schema?: string;
+};
+export type Model = {
+  schema_version?: number;
+  folders?: Record<string, string>;
+  nodes: Item[];
+  edges: Link[];
+  warnings: string[];
+  revision: number;
+};
+export type Direction = "in" | "out" | "both";
+export const describe = (n: Item) =>
+  n.missing
+    ? "Нет описания"
+    : n.domain ||
+      n.engine ||
+      n.broker ||
+      n.schema ||
+      (
+        {
+          cache: "Cache",
+          external: "External API",
+          service: "Service",
+          domain: "Домен",
+        } as Partial<Record<Kind, string>>
+      )[n.kind] ||
+      kinds[n.kind][0];
+export const relation = (e: Link) =>
+  [
+    e.relationType === "orm"
+      ? "Связь ORM"
+      : e.relationType === "logical"
+        ? "Логическая связь"
+        : "",
+    e.cardinality,
+    e.label || e.kind,
+    e.owner ? "владелец" : "",
+    e.schema,
+    e.endpoint,
+    e.key,
+    e.ttl != null ? "TTL " + e.ttl + " s" : "",
+    e.description,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+export const byId = (m: Model) => new Map(m.nodes.map((n) => [n.id, n]));
+export function walk(
+  m: Model,
+  id: string,
+  direction: Direction,
+  depth: number,
+) {
+  const dist = new Map([[id, 0]]);
+  const adj = new Map<string, string[]>();
+  function add(a: string, b: string) {
+    if (!adj.has(a)) adj.set(a, []);
+    adj.get(a)!.push(b);
+  }
+  for (const e of m.edges) {
+    if (e.kind === "er") continue;
+    if (direction !== "in") add(e.source, e.target);
+    if (direction !== "out") add(e.target, e.source);
+  }
+  for (const [a, d] of dist)
+    if (d < depth)
+      for (const b of adj.get(a) || []) if (!dist.has(b)) dist.set(b, d + 1);
+  return dist;
+}
+export function domainView(m: Model) {
+  const nodes = new Map<string, Item>(),
+    refs = new Map<string, string>();
+  for (const n of m.nodes) {
+    const name = n.domain || "Без домена";
+    const item: Item =
+      n.kind === "service" ? { id: "domain:" + name, kind: "domain", name } : n;
+    nodes.set(item.id, item);
+    refs.set(n.id, item.id);
+  }
+  const edges = m.edges
+    .map((e) => ({
+      ...e,
+      source: refs.get(e.source)!,
+      target: refs.get(e.target)!,
+    }))
+    .filter((e) => e.source !== e.target);
+  return { ...m, nodes: [...nodes.values()], edges };
+}

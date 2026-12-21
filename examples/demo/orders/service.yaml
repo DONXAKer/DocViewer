@@ -1,0 +1,31 @@
+schema_version: 1
+id: orders
+name: Order Service
+owner: Checkout
+domain: Продажи
+description: Создаёт заказы, хранит их состав и отслеживает оплату.
+technology: {language: Java, framework: Spring Boot, version: 21}
+endpoints:
+  - POST /orders
+  - GET /orders/{id}
+schedules:
+  - name: expireUnpaidOrders
+    schedule: "cron · 0 */15 * * * *"
+    zone: Europe/Moscow
+    source: OrderScheduler.java:28
+databases:
+  - id: orders-db
+    engine: PostgreSQL
+    owner: true
+    diagram: database.puml
+    tables:
+      - {name: orders, access: [read, write]}
+      - {name: order_items, access: [read, write]}
+      - {name: order_history, access: [write]}
+caches:
+  - {id: redis, key: 'order:{id}', ttl: 300, access: [read, write]}
+messaging:
+  publish:
+    - {broker: kafka, topic: order.created, event: OrderCreated}
+  consume:
+    - {broker: kafka, topic: payment.completed, event: PaymentCompleted}

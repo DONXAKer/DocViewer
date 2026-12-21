@@ -1,0 +1,14 @@
+schema_version: 1
+id: payments
+name: Payment Service
+domain: Платежи
+owner: Billing
+description: Проводит платежи через внешний шлюз.
+dependencies:
+  - {external: bank-api, protocol: HTTPS, endpoint: POST /charge}
+messaging:
+  consume:
+    - {broker: kafka, topic: order.created, event: OrderCreated}
+  publish:
+    - {broker: kafka, topic: payment.completed, event: PaymentCompleted}
+    - {broker: rabbitmq, queue: receipts, event: ReceiptReady}
