@@ -131,6 +131,23 @@ class Explorer:
         self.edges = [e for e in model["edges"] if uid in (e["source"], e["target"])]
         self.dbs = {uid} | {e["target"] for e in self.edges if e["kind"] == "database"}
 
+    def verified_connections(self, candidates):
+        """Keep the first supported proposal per directed pair across all stages."""
+        known = {n["id"] for n in self.model["nodes"] if not n.get("missing")}
+        pairs = {(e["source"], e["target"]) for e in self.edges}
+        for proposal in candidates:
+            pair = proposal.source, proposal.target
+            if (
+                self.uid not in pair
+                or not set(pair) <= known
+                or pair[0] == pair[1]
+                or pair in pairs
+                or proposal.evidence not in self.seen
+            ):
+                continue
+            pairs.add(pair)
+            yield proposal
+
     def fetch(self, action, limit):
         tool = action.get("tool")
         query = str(action.get("query", ""))[:100].strip()

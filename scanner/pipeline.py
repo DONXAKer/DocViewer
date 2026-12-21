@@ -153,7 +153,7 @@ def analyze(root, out, home, state, args, warnings):
                 continue
             stamp = digest(
                 [
-                    "v14",
+                    "v15",
                     t,
                     bool(parser(p.suffix)) if p.suffix in LANGS else False,
                     bool(sqlglot),

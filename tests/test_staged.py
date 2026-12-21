@@ -93,3 +93,51 @@ def test_resume_on_request_budget(tmp_path):
     assert reused == 2
     assert len(set(calls)) == steps == 3
     assert report["coverage"] == {"API": 1, "Код и конфигурация": 1}
+
+
+def test_staged_filters_duplicates_before_collecting_connections(tmp_path, monkeypatch):
+    from app.analysis_data import Report
+
+    explorer = explore({"app.py": "pass\n" * 52})
+    explorer.model["nodes"] = [
+        {"id": "service:" + n, "kind": "service"}
+        for n in ("backend", "existing", "repeat", "last")
+    ]
+    explorer.edges.append(
+        {
+            "source": explorer.uid,
+            "target": "service:existing",
+            "kind": "call",
+            "label": "GET",
+        }
+    )
+
+    def fragments(*_):
+        for i in range(1, 53):
+            yield 4, {f"app.py:{i}": "pass"}
+
+    def request(self, title, text, refs, **kwargs):
+        ref = next(iter(refs))
+        targets = ["existing", "unknown", "repeat"] if ref != "app.py:52" else ["last"]
+        return Report(
+            summary="Итог",
+            sources=[ref],
+            connections=[
+                {
+                    "source": explorer.uid,
+                    "target": "service:" + n,
+                    "label": "Вызов",
+                    "evidence": ref,
+                }
+                for n in targets
+            ],
+        )
+
+    monkeypatch.setattr("scanner.staged.chunks", fragments)
+    monkeypatch.setattr("scanner.staged.Session.request", request)
+    client = SimpleNamespace(config=AI(), active=True)
+    data, *_ = staged(client, tmp_path, explorer, None)
+    assert [(v["target"], v["evidence"]) for v in data["connections"]] == [
+        ("service:repeat", "app.py:1"),
+        ("service:last", "app.py:52"),
+    ]

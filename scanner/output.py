@@ -357,11 +357,11 @@ def _write_all(
                 "folders": {"service:" + sid: "." for sid in ids},
                 "warnings": [],
             }
+            local_ids = keep | {
+                alias for n in snapshot["nodes"] for alias in n.get("aliases", [])
+            }
             if model.get("object_merges"):
                 # Include only rules belonging to this part of the workspace.
-                local_ids = keep | {
-                    alias for n in snapshot["nodes"] for alias in n.get("aliases", [])
-                }
                 rules = [
                     pair for pair in model["object_merges"] if set(pair) <= local_ids
                 ]
@@ -372,7 +372,7 @@ def _write_all(
                     snapshot.pop("object_merges")
             if model.get("schema_decisions"):
                 local_decisions = [
-                    d for d in model["schema_decisions"] if d["table"] in keep
+                    d for d in model["schema_decisions"] if d["table"] in local_ids
                 ]
                 snapshot["schema_decisions"] = local_decisions
                 subset = write_decisions(subset, local_decisions)

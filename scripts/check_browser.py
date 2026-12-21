@@ -42,7 +42,20 @@ with sync_playwright() as p:
     page.locator(".er-label").filter(has_text="ORM").click()
     details.get_by_text("order_id").wait_for()
     page.get_by_label("Закрыть детали связи").click()
-    page.get_by_placeholder("Сервис, таблица, поле").fill("total_amount")
+    search = page.get_by_placeholder("Сервис, таблица, поле")
+    search.fill("total_amount")
+    categories = page.locator(".catalog > button[aria-pressed]")
+    categories.filter(has_text="Таблицы").click()
+    assert page.locator(".db-group details .item").count() == 1
+    assert page.locator(".db-group > .object-row .item").count() == 1
+    search.fill("no-such-object")
+    assert page.locator(".db-group").count() == 0
+    categories.filter(has_text="Базы данных").click()
+    assert page.locator(".db-group").count() == 0
+    search.fill("orders-db")
+    assert page.locator(".db-group").count() == 1
+    categories.filter(has_text="Базы данных").click()
+    search.fill("total_amount")
     page.locator(".catalog .item").click()
     page.locator(".inspect").get_by_text("Report Service", exact=False).first.wait_for()
     page.get_by_text("Анализ влияния").click()

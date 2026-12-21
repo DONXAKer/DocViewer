@@ -38,7 +38,7 @@ class Request(Selection):
 
 class Approval(Selection):
     token: UUID
-    connections: list[int] = Field(default_factory=list, max_length=50)
+    connections: set[int] = Field(default_factory=set)
     use_description: bool = False
     edited_description: str | None = Field(default=None, max_length=4000)
 
@@ -60,23 +60,8 @@ def selected(body):
 
 
 def validate(raw, explorer):
-    known = {n["id"] for n in explorer.model["nodes"] if not n.get("missing")}
-    pairs = {(e["source"], e["target"]) for e in explorer.edges}
     report = Report.model_validate(raw)
-    verified = []
-    for proposal in report.connections:
-        pair = proposal.source, proposal.target
-        if (
-            explorer.uid not in pair
-            or not set(pair) <= known
-            or pair[0] == pair[1]
-            or pair in pairs
-            or proposal.evidence not in explorer.seen
-        ):
-            continue
-        pairs.add(pair)
-        verified.append(proposal)
-    report.connections = verified
+    report.connections = list(explorer.verified_connections(report.connections))
     return report
 
 
@@ -227,10 +212,11 @@ def apply(body: Approval):
         else:
             reports = row["model"].get("analyses", {}).copy()
             previous = reports.get(uid, {}).get("connections", [])
+            retained = {(v["source"], v["target"]) for v in previous}
             report["connections"] = previous + [
                 v
                 for i, v in enumerate(report["connections"])
-                if i in body.connections and v not in previous
+                if i in body.connections and (v["source"], v["target"]) not in retained
             ]
             reports[uid] = report
             if body.use_description and uid.startswith("service:"):

@@ -223,3 +223,70 @@ def test_schema_decision_round_trip(shared, tmp_path, monkeypatch):
         assert diff["stale"] and diff["decision"]["note"] == "ручная заметка"
         reset = c.patch("/api/schema", json={**body, "revision": changed["revision"]})
         assert reset.status_code == 200 and "schema_decisions" not in reset.json()
+
+
+def test_same_service_conflict_survives_export(shared):
+    (shared / "warehouse/V1.sql").rename(shared / "api/V1.sql")
+    (shared / "api/V1.sql").write_text(
+        "CREATE TABLE orders (id INT PRIMARY KEY, title TEXT NOT NULL, extra TEXT);"
+    )
+    data = run([str(shared), "--no-ai", "--non-interactive"])
+    archive = (shared / "docviewer-output/viewer-import.zip").read_bytes()
+    restored = catalog(merge({}, unpack([("input.zip", archive)])))
+    for model in (data, restored):
+        (table,) = [n for n in model["nodes"] if n["name"] == "orders"]
+        assert [(d["service"], d["origin"]) for d in table["definitions"]] == [
+            ("api", "migration"),
+            ("api", "orm"),
+        ]
+        title = next(d for d in table["differences"] if d["name"] == "title")
+        assert [(v["type"].upper(), v["mandatory"]) for v in title["values"]] == [
+            ("TEXT", True),
+            ("STRING", False),
+        ]
+        assert any("Расхождения схем" in w for w in model["warnings"])
+
+
+def test_decision_follows_database_and_table_merges():
+    from app.object_merge import write_rules
+    from app.schema_choices import Change, change, write_decisions
+
+    def snapshot(files):
+        return catalog(
+            merge({}, unpack([(name, text.encode()) for name, text in files.items()]))
+        )
+
+    files = {}
+    for sid, db, table, dtype in [
+        ("a", "first", "rows", "INT"),
+        ("b", "first", "rows", "TEXT"),
+        ("c", "second", "other", "BIGINT"),
+    ]:
+        files[f"{sid}/service.yaml"] = (
+            f"id: {sid}\ndatabases: [{{id: {db}, diagram: tables.puml}}]"
+        )
+        files[f"{sid}/tables.puml"] = (
+            f"@startuml\nentity {table} {{\nid : {dtype}\n}}\n@enduml"
+        )
+    uid = "table:first:public:rows"
+    decision = Change(
+        revision=1,
+        table=uid,
+        field="id",
+        note="Ручная правка",
+        column={"type": "CUSTOM", "keys": ["UK"], "mandatory": True},
+    )
+    files = write_decisions(files, change(snapshot(files), decision))
+    moved = "table:second:public:rows"
+    target = "table:second:public:other"
+    rules = [["db:first", "db:second"]]
+    model = snapshot(write_rules(files, rules))
+    row = next(n for n in model["nodes"] if n["id"] == moved)
+    assert row["fields"][0]["type"] == "CUSTOM"
+    assert row["differences"][0]["decision"]["note"] == "Ручная правка"
+    model = snapshot(write_rules(files, [*rules, [moved, target]]))
+    row = next(n for n in model["nodes"] if n["id"] == target)
+    assert row["differences"][0]["stale"]
+    assert row["differences"][0]["decision"]["column"]["type"] == "CUSTOM"
+    assert change(model, Change(revision=2, table=target, field="id")) == []
+    assert snapshot(files)["schema_decisions"][0]["table"] == uid

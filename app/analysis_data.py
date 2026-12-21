@@ -36,7 +36,7 @@ class Report(BaseModel):
     outputs: Section = []
     storage: Section = []
     jobs: Section = []
-    connections: list[Proposal] = Field(default_factory=list, max_length=50)
+    connections: list[Proposal] = Field(default_factory=list)
     coverage: dict[str, int] = {}
     traces: list[Text] = []
     model: str = ""

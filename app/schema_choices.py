@@ -66,15 +66,17 @@ def locate(model, body):
 
 def change(model, body):
     table, diff = locate(model, body)
+    # Keep the original table identity so editing or undoing a merge is reversible.
+    original = diff.get("decision", {}).get("table", body.table)
     items = [
         d
         for d in model.get("schema_decisions", [])
-        if (d["table"], d["field"]) != (body.table, body.field)
+        if (d["table"], d["field"]) != (original, body.field)
     ]
     if body.column or body.note.strip():
         items.append(
             Decision(
-                table=body.table,
+                table=original,
                 field=body.field,
                 fingerprint=signature(table, diff),
                 column=body.column,
@@ -92,7 +94,14 @@ def apply_decisions(nodes, items):
         fields = {f["name"]: i for i, f in enumerate(table["fields"])}
         for diff in table["differences"]:
             name = diff["name"]
-            decision = decisions.get((table["id"], name))
+            decision = next(
+                (
+                    decisions[uid, name]
+                    for uid in (table["id"], *table.get("aliases", []))
+                    if (uid, name) in decisions
+                ),
+                None,
+            )
             if decision:
                 diff["decision"] = decision
                 if decision["fingerprint"] != signature(table, diff):

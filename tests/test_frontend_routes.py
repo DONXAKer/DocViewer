@@ -229,3 +229,51 @@ def test_docker_spring_config_and_contract(tmp_path, monkeypatch):
         for e in run(args)["edges"]
         if e["kind"] == "call"
     )
+
+
+def test_nginx_selects_longest_prefix_before_evaluating_regex():
+    routes = proxy_routes(
+        {
+            Path("nginx.conf"): """
+        location ^~ /api/ { proxy_pass http://general; }
+        location /api/admin/ { proxy_pass http://admin; }
+        location ~ ^/api/(admin|public)/list$ { proxy_pass http://special; }
+        location = /api/admin/exact { proxy_pass http://exact; }
+    """
+        }
+    )
+    assert proxy_target(routes, "/api/admin/orders")[0] == "admin"
+    assert proxy_target(routes, "/api/admin/list")[0] == "special"
+    assert proxy_target(routes, "/api/public/list")[0] == "general"
+    assert proxy_target(routes, "/api/admin/exact")[0] == "exact"
+
+
+def test_flask_route_methods_and_same_origin_call(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOCVIEWER_HOME", str(tmp_path / "state"))
+    root = tmp_path / "workspace"
+    front, backend = root / "front", root / "backend"
+    front.mkdir(parents=True)
+    backend.mkdir()
+    (front / "package.json").write_text('{"name":"front","scripts":{"dev":"vite"}}')
+    (front / "main.js").write_text("fetch('/customers')")
+    (backend / "requirements.txt").write_text("flask")
+    (backend / "app.py").write_text("""
+app = Flask("demo")
+@app.route("/customers")
+def customers(): pass
+
+@app.route(rule="/submit", methods=["post", "PUT"])
+def submit(): pass
+
+@app.route("/dynamic", methods=custom_methods)
+def dynamic(): pass
+""")
+    model = run([str(root), "--no-ai", "--non-interactive"])
+    api = next(n for n in model["nodes"] if n["id"] == "service:backend")
+    assert set(api["endpoints"]) == {"GET /customers", "POST /submit", "PUT /submit"}
+    assert any(
+        e["source"] == "service:front"
+        and e["target"] == api["id"]
+        and e["kind"] == "call"
+        for e in model["edges"]
+    )

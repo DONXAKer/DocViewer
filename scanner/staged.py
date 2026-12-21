@@ -406,8 +406,9 @@ def staged(client, home, explorer, progress, refresh=False, *, description=False
         result[key] = list(
             dict.fromkeys(result[key] + [v for r in partial for v in getattr(r, key)])
         )[:60]
-    result["connections"] = [c.model_dump() for r in partial for c in r.connections][
-        :50
+    proposals = (c for r in partial for c in r.connections)
+    result["connections"] = [
+        c.model_dump() for c in explorer.verified_connections(proposals)
     ]
     result["coverage"] = coverage
     result["traces"] = traces

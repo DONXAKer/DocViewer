@@ -530,12 +530,12 @@ function App() {
   }
   function databaseList() {
     const tables = new Map<string, Item[]>();
-    for (const n of model.nodes) {
+    for (const n of kind === "table" ? matches : model.nodes) {
       if (!n.db) continue;
       if (!tables.has(n.db)) tables.set(n.db, []);
       tables.get(n.db)!.push(n);
     }
-    const databases = model.nodes
+    const databases = (kind === "db" ? matches : model.nodes)
       .filter((n) => n.kind === "db" && (kind === "db" || tables.has(n.id)))
       .sort((a, b) => a.name.localeCompare(b.name));
     return databases.map((db) => {
@@ -548,7 +548,10 @@ function App() {
           {children.length > 0 && (
             <details
               open={
-                current?.db === db.id || id === db.id || databases.length === 1
+                !!query ||
+                current?.db === db.id ||
+                id === db.id ||
+                databases.length === 1
               }
             >
               <summary>Таблицы · {children.length}</summary>
@@ -781,10 +784,7 @@ function App() {
               <input
                 placeholder="Сервис, таблица, поле"
                 value={query}
-                onChange={(e) => {
-                  search(e.target.value);
-                  filter("");
-                }}
+                onChange={(e) => search(e.target.value)}
               />
               {query && (
                 <button onClick={() => search("")}>
@@ -799,25 +799,25 @@ function App() {
               <Network size={17} />
               Общая карта
             </button>
-            {!query &&
-              (Object.keys(kinds) as Kind[])
-                .filter((k) => k !== "domain")
-                .map((k) => {
-                  const [label, Icon, color] = kinds[k];
-                  return (
-                    <button
-                      key={k}
-                      className={"row " + (kind === k ? "selected" : "")}
-                      onClick={() => filter(kind === k ? "" : k)}
-                    >
-                      <Icon color={color} size={17} />
-                      {label}
-                      <small>
-                        {model.nodes.filter((n) => n.kind === k).length}
-                      </small>
-                    </button>
-                  );
-                })}
+            {(Object.keys(kinds) as Kind[])
+              .filter((k) => k !== "domain")
+              .map((k) => {
+                const [label, Icon, color] = kinds[k];
+                return (
+                  <button
+                    key={k}
+                    className={"row " + (kind === k ? "selected" : "")}
+                    aria-pressed={kind === k}
+                    onClick={() => filter(kind === k ? "" : k)}
+                  >
+                    <Icon color={color} size={17} />
+                    {label}
+                    <small>
+                      {model.nodes.filter((n) => n.kind === k).length}
+                    </small>
+                  </button>
+                );
+              })}
             {differences.length > 0 && (
               <details className="schema-index">
                 <summary>Расхождения схем · {differences.length}</summary>

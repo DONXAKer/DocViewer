@@ -53,7 +53,7 @@ def reconcile(table, definitions, warnings):
         for d in definitions
     ]
     conflicts = sum(d["conflicting"] for d in differences)
-    services = ", ".join(d["service"] for d in definitions)
+    services = ", ".join(dict.fromkeys(d["service"] for d in definitions))
     warnings.append(
         f"Расхождения схем · {table['db'][3:]}/{table['schema']}.{table['name']} · "
         f"разные свойства полей — {conflicts}, неполные описания — {len(differences) - conflicts} · {services}"

@@ -158,7 +158,8 @@ def catalog(docs):
                 text = files[db.diagram]
                 sources = {}
                 path = key + "/" + db.diagram
-                tables, links = parse(text, path, sources=sources)
+                variants = {}
+                tables, links = parse(text, path, sources=sources, variants=variants)
                 info["diagrams"][key + "/" + db.diagram] = text
                 for name, fields in tables.items():
                     origin, source = sources.get(name, ("diagram", path))
@@ -170,6 +171,15 @@ def catalog(docs):
                             "fields": fields,
                         }
                     )
+                    for extra_origin, extra_source, columns in variants.get(name, []):
+                        definitions[tid(name)].append(
+                            {
+                                "service": key,
+                                "source": extra_source,
+                                "origin": extra_origin,
+                                "fields": columns,
+                            }
+                        )
                     node(
                         tid(name),
                         "table",

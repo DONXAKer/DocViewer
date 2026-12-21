@@ -255,3 +255,37 @@ def test_dynamic_search_path_is_not_silently_public():
     )
     assert set(data.tables) == {"sales.y"}
     assert any("search_path" in w for w in warnings)
+
+
+def test_fallback_preserves_qualified_sql_types(monkeypatch):
+    monkeypatch.setattr("scanner.schema.sqlglot", None)
+    warnings = []
+    data = schema(
+        {
+            Path("V1.sql"): """
+    CREATE TABLE events (
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+        updated_at TIMESTAMP(6) WITHOUT TIME ZONE,
+        amount DOUBLE PRECISION CHECK (amount > 0),
+        tag CHARACTER VARYING(60) UNIQUE,
+        user_id BIGINT REFERENCES users(id)
+    );
+    ALTER TABLE events ADD COLUMN price DECIMAL(19, 2) DEFAULT 0;
+    """
+        },
+        [],
+        warnings,
+        "public",
+    )
+    cols = data.tables["public.events"]
+    assert {k: v["type"] for k, v in cols.items()} == {
+        "created_at": "TIMESTAMP WITH TIME ZONE",
+        "updated_at": "TIMESTAMP(6) WITHOUT TIME ZONE",
+        "amount": "DOUBLE PRECISION",
+        "tag": "CHARACTER VARYING(60)",
+        "user_id": "BIGINT",
+        "price": "DECIMAL(19, 2)",
+    }
+    assert cols["created_at"]["mandatory"]
+    assert cols["tag"]["keys"] == ["UK"]
+    assert cols["user_id"]["keys"] == ["FK"]

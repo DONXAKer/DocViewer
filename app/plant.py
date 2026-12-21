@@ -13,10 +13,12 @@ LINK = re.compile(
 )
 
 
-def parse(text, path, *, sources=None):
+def parse(text, path, *, sources=None, variants=None):
     tables, aliases, links = {}, {}, []
     current = None
     pending = None
+    entity = None
+    variant = None
     state = "start"
     for number, line in enumerate(text.splitlines(), 1):
 
@@ -36,6 +38,17 @@ def parse(text, path, *, sources=None):
         ):
             pending = (m[1], m[2])
             continue
+        target = current
+        if current is not None and variants is not None:
+            if m := re.fullmatch(r"' docviewer-variant (orm|diagram) (.+)", line):
+                variant = []
+                variants.setdefault(entity, []).append((m[1], m[2], variant))
+                continue
+            if line.startswith("' docviewer-field "):
+                line = line.removeprefix("' docviewer-field ").strip()
+                if variant is None or not FIELD.fullmatch(line):
+                    fail("Некорректное поле варианта схемы")
+                target = variant
         line = line.split("'", 1)[0].strip()
         if not line:
             continue
@@ -50,10 +63,10 @@ def parse(text, path, *, sources=None):
                 continue
             elif m := FIELD.fullmatch(line):
                 mandatory, name, dtype, tags = m.groups()
-                if any(c["name"] == name for c in current):
+                if any(c["name"] == name for c in target):
                     fail("Повтор поля " + name)
                 keys = re.findall(r"<<(PK|FK|UK)>>", tags.upper())
-                current.append(
+                target.append(
                     {
                         "name": name,
                         "type": dtype.strip(),
@@ -68,6 +81,8 @@ def parse(text, path, *, sources=None):
             alias = m[2] or name
             if name in tables or alias in aliases:
                 fail("Повтор таблицы или псевдонима")
+            entity = name
+            variant = None
             aliases[alias] = name
             tables[name] = current = []
             if sources is not None and pending:

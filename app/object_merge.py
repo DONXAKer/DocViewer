@@ -106,6 +106,7 @@ def apply_rules(nodes, edges, definitions, rules, warnings):
         if dst in nodes:
             combine(nodes[dst], other)
         else:
+            other.setdefault("aliases", []).append(src)
             other["id"] = dst
             nodes[dst] = other
         if src in definitions:

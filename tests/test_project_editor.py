@@ -706,3 +706,58 @@ def test_auto_description_reads_code_rejects_map_boilerplate_and_saves_only_text
         ]
         == edit
     )
+
+
+def test_accept_more_than_fifty_connections_across_reports(workspace, monkeypatch):
+    client, root = workspace
+    (root / "team/backend/db.sql").write_text(
+        "".join(f"CREATE TABLE sample_{i} (id INT);\n" for i in range(52))
+    )
+    model = create(client, root)
+    targets = [n["id"] for n in model["nodes"] if n["kind"] == "table"]
+    assert len(targets) == 52
+    pid = model["id"]
+    monkeypatch.setenv("DOCVIEWER_AI_MODEL", "test")
+
+    def request(self, path, payload):
+        ref = "team/backend/main.py:1"
+        answer = {
+            "summary": "Проверка",
+            "sources": [ref],
+            "connections": [
+                {
+                    "source": "service:backend",
+                    "target": dest,
+                    "label": "Чтение",
+                    "evidence": ref,
+                }
+                for dest in targets
+            ],
+        }
+        return {"choices": [{"message": {"content": json.dumps(answer)}}]}
+
+    monkeypatch.setattr(review.ModelClient, "request", request)
+    for revision, count in [(1, 50), (2, 2)]:
+        selection = {
+            "project": pid,
+            "object_id": "service:backend",
+            "revision": revision,
+        }
+        response = client.post("/api/analysis/preview", json=selection)
+        assert response.status_code == 200, response.text
+        draft = response.json()
+        assert len(draft["report"]["connections"]) == (52 if revision == 1 else 2)
+        response = client.post(
+            "/api/analysis/apply",
+            json={
+                **selection,
+                "token": draft["token"],
+                "connections": list(range(count)),
+            },
+        )
+        assert response.status_code == 200, response.text
+    result = client.post("/api/projects/" + pid + "/rescan").json()
+    assert len(service(result)["analysis"]["connections"]) == 52
+    assert {e["target"] for e in result["edges"] if e["kind"] == "confirmed"} == set(
+        targets
+    )

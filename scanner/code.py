@@ -258,7 +258,8 @@ def python_facts(text, path):
                 (
                     ast.unparse(k.value)
                     for k in n.keywords
-                    if k.arg in ("url", "queue", "routing_key", "topic", "path", "name")
+                    if k.arg
+                    in ("url", "queue", "routing_key", "topic", "path", "name", "rule")
                 ),
                 "",
             )
@@ -286,16 +287,32 @@ def python_facts(text, path):
             r"(?:app|router|api|bp|blueprint)\.(get|put|post|delete|patch|route)|path|re_path",
             fn,
         ):
-            result.append(
-                fact(
-                    "endpoint",
-                    source,
-                    value=fn.split(".")[-1].upper()
-                    + " "
-                    + str(prefixes.get(fn.split(".")[0], ""))
-                    + val,
+            receiver, _, verb = fn.rpartition(".")
+            methods = [verb.upper()]
+            if verb == "route":
+                declared = next(
+                    (kw.value for kw in n.keywords if kw.arg == "methods"), None
                 )
-            )
+                if (
+                    declared is None
+                    or isinstance(declared, ast.Constant)
+                    and declared.value is None
+                ):
+                    methods = ["GET"]
+                elif isinstance(declared, (ast.List, ast.Tuple, ast.Set)):
+                    methods = [
+                        v.value.upper()
+                        for v in declared.elts
+                        if isinstance(v, ast.Constant)
+                        and isinstance(v.value, str)
+                        and v.value.isalpha()
+                    ]
+                else:
+                    # Dynamic method lists cannot be inferred safely.
+                    continue
+            route = str(prefixes.get(receiver, "")) + val
+            for method in dict.fromkeys(methods):
+                result.append(fact("endpoint", source, value=method + " " + route))
         elif (
             fn.endswith(("execute", "executemany", "text", "raw"))
             and n.args

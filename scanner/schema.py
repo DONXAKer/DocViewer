@@ -225,6 +225,7 @@ class Schema:
         self.notes = []
         self.sources = {}
         self.origins = {}
+        self.variants = {}
         self.warnings = warnings
         self.default = default
         self.reset_path()
@@ -294,10 +295,22 @@ class Schema:
         if re.match(r"(?i)(KEY|INDEX|CHECK|UNIQUE KEY)\b", col):
             self.notes.append(table + " " + clean(col.split("(")[0]))
             return
-        match = re.match(r"(\w+)\s+([\w.]+(?:\s*\([\d, ]+\))?(?:\[\])?)", col)
+        match = re.fullmatch(r"(\w+)\s+(.+)", col)
         if not match:
             raise ValueError()
-        name, dtype = match.groups()
+        name, declaration = match.groups()
+        # A type may include spaces and precision before its final qualifier.
+        boundary = re.search(
+            r"(?i)\s+(?:NOT NULL|NULL|PRIMARY KEY|FOREIGN KEY|UNIQUE|REFERENCES|"
+            r"CONSTRAINT|CHECK|DEFAULT|COLLATE|GENERATED|IDENTITY|AUTO_INCREMENT|"
+            r"AUTOINCREMENT|COMMENT|CHARACTER SET|ON UPDATE|ENCODE|USING)\b",
+            declaration,
+        )
+        dtype = declaration[: boundary.start()] if boundary else declaration
+        if field(dtype)["type"] != dtype:
+            self.warnings.append(
+                f"{table}.{name} — проверьте тип колонки · {clean(dtype)}"
+            )
         keys = [
             key
             for pattern, key in [
@@ -401,14 +414,27 @@ class Schema:
             source = " ".join(self.sources[t].splitlines())
             lines.append(f"' docviewer-source {self.origins[t]} {source}")
             lines.append('entity "' + t.rsplit(".", 1)[1] + '" as ' + alias + " {")
-            for name, f in subset[t].items():
-                lines.append(
-                    ("  * " if f["mandatory"] else "  ")
-                    + name
-                    + " : "
-                    + f["type"]
-                    + "".join(" <<" + k + ">>" for k in f["keys"])
-                )
+            # Extra definitions travel as ordinary comments in a v1 diagram.
+            # Only the main definition produces an entity and ER links.
+            for origin, path, columns in [
+                (None, "", subset[t]),
+                *self.variants.get(t, []),
+            ]:
+                prefix = "  "
+                if origin:
+                    lines.append(
+                        f"' docviewer-variant {origin} " + " ".join(path.splitlines())
+                    )
+                    prefix = "' docviewer-field "
+                for name, f in columns.items():
+                    lines.append(
+                        prefix
+                        + ("* " if f["mandatory"] else "")
+                        + name
+                        + " : "
+                        + f["type"]
+                        + "".join(" <<" + k + ">>" for k in f["keys"])
+                    )
             lines.append("}")
         for (t, c), dest in sorted(self.refs.items()):
             if t in subset and dest in subset and c in subset[t]:
@@ -517,8 +543,10 @@ def schema(files, orm, warnings, default):
             result.tables[name] = item["fields"]
             result.sources[name] = item["source"]
             result.origins[name] = "orm"
-        elif set(item["fields"]) - result.tables[name].keys():
-            warnings.append(f"{name} — поля ORM расходятся с миграциями")
+        elif item["fields"] and item["fields"] != result.tables[name]:
+            result.variants.setdefault(name, []).append(
+                ("orm", item["source"], item["fields"])
+            )
     for p, t in files.items():
         if p.suffix != ".puml":
             continue
@@ -529,11 +557,18 @@ def schema(files, orm, warnings, default):
             continue
         for name, fields in tables.items():
             full = result.full(name)
-            if full not in result.tables and full not in result.deleted:
-                result.tables[full] = {
-                    f["name"]: field(f["type"], f["mandatory"], f["keys"])
-                    for f in fields
-                }
+            if full in result.deleted:
+                continue
+            columns = {
+                f["name"]: field(f["type"], f["mandatory"], f["keys"]) for f in fields
+            }
+            if full in result.tables:
+                if columns != result.tables[full]:
+                    result.variants.setdefault(full, []).append(
+                        ("diagram", str(p), columns)
+                    )
+            else:
+                result.tables[full] = columns
                 result.sources[full] = str(p)
                 result.origins[full] = "diagram"
         for parent, child, card, label in rels:

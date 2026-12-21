@@ -93,21 +93,27 @@ def proxy_routes(group, *, rewrites=None):
 
 def proxy_target(routes, path):
     """Choose one unambiguous exact match, literal regex or longest prefix."""
-    matches = {}
+    exact, regex, prefixes = set(), set(), {}
     for mode, pattern, target in routes:
         if mode in ("=", "~"):
-            if pattern != path:
-                continue
-            priority = (3 if mode == "=" else 1, 0)
-        else:
-            if not path.startswith(pattern):
-                continue
-            priority = (2 if mode == "^~" else 0, len(pattern))
-        matches.setdefault(priority, set()).add(target)
-    if matches:
-        targets = matches[max(matches)]
-        if len(targets) == 1:
-            return next(iter(targets))
+            if pattern == path:
+                (exact if mode == "=" else regex).add(target)
+        elif path.startswith(pattern):
+            prefixes.setdefault(len(pattern), set()).add((mode, target))
+
+    longest = prefixes[max(prefixes)] if prefixes else set()
+    # Only the selected prefix can suppress regex matching. Conflicting
+    # configurations for the same path must not invent a unique upstream.
+    if exact:
+        targets = exact
+    elif regex:
+        targets = {target for mode, target in longest if mode == "^~"}
+        if not longest or any(mode != "^~" for mode, _ in longest):
+            targets.update(regex)
+    else:
+        targets = {target for _, target in longest}
+    if len(targets) == 1:
+        return next(iter(targets))
 
 
 def proxy_rewrite_target(rewrites, routes, route):
