@@ -3,6 +3,7 @@
 import os
 import re
 import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
@@ -51,26 +52,50 @@ def choose(prompt, options):
             return options[int(response) - 1]
 
 
-class Review:
-    def __init__(self, state, home, args, warnings):
-        self.state = state
-        self.decisions = load(state / "decisions.yaml")
-        self.pending = []
-        self.warnings = warnings
-        self.profile = args.profile
-        self.interactive = not args.non_interactive and sys.stdin.isatty()
-        self.review = args.review
-        self.calls = 0
-        self.reused = 0
-        self.config = (
-            AI()
-            if args.no_ai
-            else AI.model_validate(load(home / "config.yaml").get("ai", {}))
+def local_settings():
+    # Only read the application's file. Never source the workspace being scanned.
+    path = Path(__file__).resolve().parents[1] / ".env"
+    if not path.is_file():
+        return {}
+    values = {}
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() in {"DOCVIEWER_AI_URL", "DOCVIEWER_AI_MODEL"}:
+            values[key.strip()] = value.strip().strip("\"'")
+    return values
+
+
+class ModelClient:
+    def __init__(
+        self,
+        home,
+        warnings,
+        *,
+        enabled=True,
+        interactive=False,
+        model=None,
+        base_url=None,
+    ):
+        self.interactive = interactive
+        settings = load(home / "config.yaml").get("ai", {}) if enabled else {}
+        cfg = AI.model_validate(settings)
+        self.config = cfg
+        local = local_settings() if enabled else {}
+        cfg.base_url = (
+            base_url
+            or os.getenv("DOCVIEWER_AI_URL")
+            or settings.get("base_url")
+            or local.get("DOCVIEWER_AI_URL")
+            or cfg.base_url
+        ).rstrip("/")
+        cfg.model = (
+            model
+            or os.getenv("DOCVIEWER_AI_MODEL")
+            or settings.get("model")
+            or local.get("DOCVIEWER_AI_MODEL")
+            or cfg.model
         )
-        cfg = self.config
-        cfg.base_url = (args.base_url or cfg.base_url).rstrip("/")
-        cfg.model = args.model or cfg.model
-        self.active = cfg.enabled and not args.no_ai
+        self.active = cfg.enabled and enabled and cfg.max_requests > 0
         if not self.active:
             return
         url = urlsplit(cfg.base_url)
@@ -87,6 +112,10 @@ class Review:
         if (
             url.hostname not in ("localhost", "127.0.0.1", "::1")
             and not cfg.allow_remote
+            and not (
+                url.hostname == "host.docker.internal"
+                and os.getenv("DOCVIEWER_DOCKER_AI_URL") == cfg.base_url
+            )
         ):
             self.active = False
             warnings.append(
@@ -136,6 +165,26 @@ class Review:
             )
             response.raise_for_status()
             return response.json()
+
+
+class Review(ModelClient):
+    def __init__(self, state, home, args, warnings):
+        self.state = state
+        self.decisions = load(state / "decisions.yaml")
+        self.pending = []
+        self.warnings = warnings
+        self.profile = args.profile
+        self.review = args.review
+        self.calls = 0
+        self.reused = 0
+        super().__init__(
+            home,
+            warnings,
+            enabled=not args.no_ai,
+            interactive=not args.non_interactive and sys.stdin.isatty(),
+            model=args.model,
+            base_url=args.base_url,
+        )
 
     def suggest(self, question):
         if not self.active:

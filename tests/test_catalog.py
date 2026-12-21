@@ -191,3 +191,21 @@ def test_importer_v1_versions_and_legacy(client):
     assert model["schema_version"] == 1 and model["revision"] == 2
     assert len(model["nodes"]) == 3
     assert c.get("/api/export/json?service=service:first").json()["schema_version"] == 1
+
+
+def test_service_edits_create_catalog_revision(client):
+    seed(client)
+    payload = {
+        "service": "service:orders",
+        "revision": 1,
+        "description": "Принимает заказ",
+        "domain": "Покупки",
+        "others": ["service:payments"],
+    }
+    updated = client.patch("/api/services", json=payload)
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["revision"] == 2
+    assert client.patch("/api/services", json=payload).status_code == 409
+    assert len(client.get("/api/search?q=Покупки").json()) == 2
+    assert "Покупки" not in client.get("/api/catalog?revision=1").text
+    assert "Принимает заказ" in client.get("/api/history").text

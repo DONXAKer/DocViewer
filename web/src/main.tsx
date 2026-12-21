@@ -67,6 +67,33 @@ async function api(url: string, options?: RequestInit) {
     );
   return data;
 }
+type ScanStatus = {
+  stage: string;
+  current: string;
+  done: number;
+  total: number | null;
+};
+function Progress({ status }: { status: ScanStatus }) {
+  const { stage, current, done, total } = status;
+  return (
+    <div className="scan-progress" role="status">
+      <div className="line">
+        <strong>{stage}</strong>
+        {!!total && (
+          <small>
+            {done} из {total} · осталось {total - done}
+          </small>
+        )}
+      </div>
+      <progress
+        aria-label={stage}
+        value={total ? done : undefined}
+        max={total || 1}
+      />
+      <small title={current}>{current}</small>
+    </div>
+  );
+}
 function Diff({ changes }: { changes: Preview["changes"] }) {
   return (
     <>
@@ -160,15 +187,38 @@ function App() {
     modal("project");
     browse();
   }
+  const [progress, setProgress] = useState<ScanStatus>();
   function scanProject(create: boolean) {
     run(async () => {
-      const data = await api(
-        create
-          ? editing
-            ? "projects/" + project
-            : "projects"
-          : "projects/" + project + "/rescan",
-        {
+      const token = Array.from(
+        crypto.getRandomValues(new Uint8Array(16)),
+        (x) => x.toString(16).padStart(2, "0"),
+      ).join("");
+      const path = create
+        ? editing
+          ? "projects/" + project
+          : "projects"
+        : "projects/" + project + "/rescan";
+      let active = true;
+      let timer: number | undefined;
+      setProgress({
+        stage: "Поиск файлов",
+        current: create ? folder : selectedProject?.folder || "",
+        done: 0,
+        total: null,
+      });
+      async function poll() {
+        try {
+          const value = await api("projects/progress/" + token);
+          if (active && value) setProgress(value);
+        } catch {
+          /* The scan request reports any terminal error. */
+        }
+        if (active) timer = window.setTimeout(poll, 350);
+      }
+      timer = window.setTimeout(poll, 150);
+      try {
+        const data = await api(path + "?progress_id=" + token, {
           method: create && editing ? "PUT" : "POST",
           headers: { "Content-Type": "application/json" },
           body: create
@@ -178,11 +228,15 @@ function App() {
                 db_schema: dbSchema.trim() || null,
               })
             : undefined,
-        },
-      );
-      setProjects(await api("projects"));
-      await switchProject(data.id, data);
-      modal("");
+        });
+        setProjects(await api("projects"));
+        await switchProject(data.id, data);
+        modal("");
+      } finally {
+        active = false;
+        window.clearTimeout(timer);
+        setProgress(undefined);
+      }
     });
   }
 
@@ -394,6 +448,68 @@ function App() {
         .includes(query.toLowerCase()),
   );
   const list = kind || query ? matches : services;
+  function catalogRow(n: Item) {
+    return (
+      <div key={n.id} className="object-row">
+        <button
+          className={"row item " + (id === n.id ? "selected" : "")}
+          title={n.id}
+          onClick={() => choose(n.id)}
+        >
+          <ItemIcon n={n} />
+          <div>
+            {n.name}
+            <small>
+              {n.db
+                ? kind === "db" || kind === "table"
+                  ? n.schema
+                  : n.db.slice(3) + " · " + n.schema
+                : describe(n)}
+            </small>
+          </div>
+        </button>
+        <button
+          className="eye"
+          title={(concealed.includes(n.id) ? "Показать " : "Скрыть ") + n.name}
+          aria-pressed={concealed.includes(n.id)}
+          onClick={() => toggleObject(n.id)}
+        >
+          {concealed.includes(n.id) ? <EyeOff size={16} /> : <Eye size={16} />}
+        </button>
+      </div>
+    );
+  }
+  function databaseList() {
+    const tables = new Map<string, Item[]>();
+    for (const n of model.nodes) {
+      if (!n.db) continue;
+      if (!tables.has(n.db)) tables.set(n.db, []);
+      tables.get(n.db)!.push(n);
+    }
+    const databases = model.nodes
+      .filter((n) => n.kind === "db" && (kind === "db" || tables.has(n.id)))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    return databases.map((db) => {
+      const children = (tables.get(db.id) || []).sort((a, b) =>
+        (a.schema + "." + a.name).localeCompare(b.schema + "." + b.name),
+      );
+      return (
+        <div key={db.id} className="db-group">
+          {catalogRow(db)}
+          {children.length > 0 && (
+            <details
+              open={
+                current?.db === db.id || id === db.id || databases.length === 1
+              }
+            >
+              <summary>Таблицы · {children.length}</summary>
+              {children.map(catalogRow)}
+            </details>
+          )}
+        </div>
+      );
+    });
+  }
   const distances =
     mode === "impact" ? walk(model, anchor, direction, depth) : undefined;
   const home = mode === "all" || mode === "domains";
@@ -529,6 +645,18 @@ function App() {
                   <span>Импорт</span>
                 </button>
               </>
+            )}
+            {project && (
+              <a
+                className="project-zip"
+                title="ZIP проекта"
+                aria-label="ZIP проекта"
+                href={exportUrl("project")}
+                download
+              >
+                <FileArchive size={16} />
+                <span>ZIP проекта</span>
+              </a>
             )}
             <button
               disabled={busy}
@@ -694,38 +822,9 @@ function App() {
                   ? kinds[kind][0]
                   : "Все сервисы"}
             </h4>
-            {list.map((n) => (
-              <div key={n.id} className="object-row">
-                <button
-                  className={"row item " + (id === n.id ? "selected" : "")}
-                  title={n.id}
-                  onClick={() => choose(n.id)}
-                >
-                  <ItemIcon n={n} />
-                  <div>
-                    {n.name}
-                    <small>
-                      {n.db ? n.db.slice(3) + " · " + n.schema : describe(n)}
-                    </small>
-                  </div>
-                </button>
-                <button
-                  className="eye"
-                  title={
-                    (concealed.includes(n.id) ? "Показать " : "Скрыть ") +
-                    n.name
-                  }
-                  aria-pressed={concealed.includes(n.id)}
-                  onClick={() => toggleObject(n.id)}
-                >
-                  {concealed.includes(n.id) ? (
-                    <EyeOff size={16} />
-                  ) : (
-                    <Eye size={16} />
-                  )}
-                </button>
-              </div>
-            ))}
+            {kind === "db" || kind === "table"
+              ? databaseList()
+              : list.map(catalogRow)}
             {model.warnings.length > 0 && (
               <details>
                 <summary>Предупреждения · {model.warnings.length}</summary>
@@ -737,6 +836,7 @@ function App() {
           </aside>
         )}
         <section>
+          {progress && !dialog && <Progress status={progress} />}
           <div className="toolbar">
             {!home && (
               <button onClick={overview} title="Общая карта">
@@ -862,8 +962,50 @@ function App() {
           )}
           {mode === "object" && current ? (
             <ObjectView
-              key={current.id}
+              key={[project, model.revision, current.id].join(":")}
               item={current}
+              editor={
+                !offline &&
+                !demo &&
+                !current.missing &&
+                current.kind === "service"
+                  ? {
+                      services,
+                      generate: async () =>
+                        (
+                          await api("services/describe", {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                              project,
+                              service: current.id,
+                              revision: model.revision,
+                            }),
+                          })
+                        ).description,
+                      save: async (fields) => {
+                        setBusy(true);
+                        try {
+                          const data = await api("services", {
+                            method: "PATCH",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                              project,
+                              service: current.id,
+                              revision: model.revision,
+                              ...fields,
+                            }),
+                          });
+                          setModel((prev) => (prev === model ? data : prev));
+                          if (project) setProjects(await api("projects"));
+                          if (fields.domain !== undefined) setDomain("");
+                        } finally {
+                          setBusy(false);
+                        }
+                      },
+                    }
+                  : undefined
+              }
               model={visibleModel}
               choose={choose}
               hide={toggleObject}
@@ -1070,7 +1212,7 @@ function App() {
                 <X size={19} />
               </button>
             </div>
-            {dialog === "project" && (
+            {dialog === "project" && !progress && (
               <form
                 className="project-form"
                 onSubmit={(e) => {
@@ -1392,7 +1534,11 @@ function App() {
                 ))}
               </>
             )}
-            {busy && <p>Загрузка…</p>}
+            {progress ? (
+              <Progress status={progress} />
+            ) : (
+              busy && <p>Загрузка…</p>
+            )}
             {error && <p className="error">{error}</p>}
           </article>
         </div>

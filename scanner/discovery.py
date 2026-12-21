@@ -91,9 +91,11 @@ ENTRY = re.compile(
 )
 
 
-def files(root, exclude, warnings):
+def candidates(root, exclude, progress):
     for base, dirs, names in os.walk(root):
         folder = Path(base)
+        if progress:
+            progress("Поиск файлов", str(folder.relative_to(root)))
         dirs[:] = sorted(
             d
             for d in dirs
@@ -122,15 +124,25 @@ def files(root, exclude, warnings):
                 )
             ):
                 continue
-            try:
-                if p.stat().st_size > 4 * 1024**2:
-                    warnings.append(f"{p.relative_to(root)} — больше 4 МиБ")
-                    continue
-                text = p.read_text(encoding="utf-8-sig")
-                if "\x00" not in text:
-                    yield p.relative_to(root), text
-            except (OSError, UnicodeError):
-                warnings.append(f"{p.relative_to(root)} — не удалось прочитать")
+            yield p
+
+
+def files(root, exclude, warnings, progress=None):
+    paths = list(candidates(root, exclude, progress))
+    for i, p in enumerate(paths):
+        if progress:
+            progress("Чтение файлов", str(p.relative_to(root)), i, len(paths))
+        if p.is_symlink() or not p.resolve().is_relative_to(root):
+            continue
+        try:
+            if p.stat().st_size > 4 * 1024**2:
+                warnings.append(f"{p.relative_to(root)} — больше 4 МиБ")
+                continue
+            text = p.read_text(encoding="utf-8-sig")
+            if "\x00" not in text:
+                yield p.relative_to(root), text
+        except (OSError, UnicodeError):
+            warnings.append(f"{p.relative_to(root)} — не удалось прочитать")
 
 
 def flatten(obj, prefix=""):
@@ -174,14 +186,15 @@ def configs(path, text, profile):
         yield {}, dict(flatten(tomllib.loads(text)))
 
 
-def scan_config(sources, profile, warnings):
+def scan_config(sources, profile, warnings, progress=None):
     config = defaultdict(dict)
     compose = defaultdict(dict)
     container_names = set()
     contracts = defaultdict(list)
-    for path in sorted(
-        sources, key=lambda p: (p.stem == "application-" + profile, str(p))
-    ):
+    paths = sorted(sources, key=lambda p: (p.stem == "application-" + profile, str(p)))
+    for i, path in enumerate(paths):
+        if progress:
+            progress("Разбор конфигурации", str(path), i, len(paths))
         try:
             for data, flat in configs(path, sources[path], profile):
                 if "openapi" in data or "swagger" in data or "asyncapi" in data:
@@ -260,6 +273,44 @@ def discover(sources, compose, root, warnings):
             runnable.add(p.parent)
         if p.name == "package.json" and re.search(r'"(?:start|dev)"\s*:', t):
             runnable.add(p.parent)
+    # Separate leaf applications even when a workspace root has its own start script.
+    for d in markers:
+        if (
+            not any(other != d and other.is_relative_to(d) for other in markers)
+            and any(
+                p.is_relative_to(d)
+                and p.suffix
+                in {
+                    ".ts",
+                    ".tsx",
+                    ".js",
+                    ".jsx",
+                    ".py",
+                    ".cs",
+                    ".go",
+                    ".rs",
+                    ".kt",
+                    ".java",
+                    ".php",
+                    ".rb",
+                }
+                for p in sources
+            )
+            and (
+                (root / d / ".git").exists()
+                or any(
+                    (d / name) in sources
+                    for name in (
+                        "package.json",
+                        "pyproject.toml",
+                        "go.mod",
+                        "Cargo.toml",
+                        "composer.json",
+                    )
+                )
+            )
+        ):
+            runnable.add(d)
     for d in markers:
         if not any(
             d.is_relative_to(a) or a.is_relative_to(d)
@@ -269,6 +320,34 @@ def discover(sources, compose, root, warnings):
             for p in sources
         ):
             runnable.add(d)
+    # A standalone repository next to an application may only contain migrations.
+    for p in sources:
+        if p.suffix not in {
+            ".sql",
+            ".prisma",
+            ".puml",
+            ".py",
+            ".java",
+            ".kt",
+            ".js",
+            ".ts",
+            ".go",
+            ".rs",
+            ".cs",
+        }:
+            continue
+        if any(parent in runnable for parent in p.parents):
+            continue
+        repo = next(
+            (
+                parent
+                for parent in p.parents
+                if parent != Path(".") and (root / parent / ".git").exists()
+            ),
+            None,
+        )
+        if repo is not None and not any(d.is_relative_to(repo) for d in runnable):
+            runnable.add(repo)
     if not runnable and any(p.suffix in (".sql", ".puml", ".prisma") for p in sources):
         runnable.add(Path("."))
     if not runnable and any(

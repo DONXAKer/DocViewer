@@ -44,7 +44,8 @@ def scan_log(home, root, client):
 
 
 @contextmanager
-def scan_project(root, out, home, args, *, client, revision=1):
+def scan_project(root, out, home, args, *, client, revision=1, progress=None):
+    args.progress = progress
     state = home / "projects" / (slug(root.name) + "-" + digest(str(root))[:12])
     warnings = []
     with scan_log(home, root, client) as log:
@@ -59,7 +60,11 @@ def scan_project(root, out, home, args, *, client, revision=1):
             phase = "анализ"
             data = analyze(root, out, home, state, args, warnings)
             phase = "публикация"
-            with publish(out, *data, warnings, root, revision=revision) as (
+            if getattr(args, "progress", None):
+                args.progress("Сохранение карты", out.name)
+            with publish(
+                out, *data, warnings, root, revision=revision, progress=progress
+            ) as (
                 model,
                 files,
             ):

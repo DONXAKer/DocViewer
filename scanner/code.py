@@ -547,11 +547,22 @@ def other_facts(text, path):
         text,
     ):
         if m[2].strip():
+            method = (m[1] or "HTTP").upper()
+            if m[0].startswith("fetch"):
+                tail = text[m.end() : m.end() + 500].lstrip()
+                if tail.startswith(")"):
+                    method = "GET"
+                elif verb := re.match(
+                    r""",\s*\{[^{}]*?\bmethod\s*:\s*["'](get|post|put|delete|patch)["']""",
+                    tail,
+                    re.IGNORECASE,
+                ):
+                    method = verb[1].upper()
             yield fact(
                 "call",
                 src(m.start()),
                 target=expression(m[2]),
-                method=(m[1] or "HTTP").upper(),
+                method=method,
             )
     patterns = [
         (

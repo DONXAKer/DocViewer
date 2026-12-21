@@ -11,10 +11,10 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from . import projects
+from . import projects, service_editor
 from .catalog import LIMIT, catalog, explore, merge, unpack
-from .export import DIST, ROOT, import_archive, markdown, offline, scope
-from .format import LEGACY_VERSION, VERSION, versioned
+from .export import DIST, ROOT, import_archive, markdown, offline, scope, zipped
+from .format import LEGACY_VERSION, VERSION, manifest, versioned
 from .importers.v1 import Service
 from .storage import engine, latest, previews, versions
 
@@ -170,6 +170,19 @@ def get_catalog(revision: int | None = None):
     return dict(revision=row["revision"], **versioned(row["model"]))
 
 
+@app.post("/api/services/describe")
+def describe_service(body: service_editor.Selection):
+    row = projects.get_row(body.project) if body.project else snapshot()
+    return service_editor.describe(row, body)
+
+
+@app.patch("/api/services")
+def edit_service(body: service_editor.Edit):
+    if body.project:
+        return service_editor.save_project(body)
+    return service_editor.save_catalog(body, engine, changes)
+
+
 @app.get("/api/search")
 def search(q: str):
     return [
@@ -219,17 +232,39 @@ def demo():
 
 @app.get("/api/export/{fmt}")
 def export(
-    fmt: Literal["html", "json", "markdown", "zip"],
+    fmt: Literal["html", "json", "markdown", "zip", "project"],
     service: str = "",
     project: str = "",
     revision: int | None = None,
 ):
     try:
-        if fmt == "zip":
+        if fmt in ("zip", "project"):
             if not project:
                 raise HTTPException(422, "Укажите проект")
             row = projects.get_row(project)
-            return download(import_archive(row["files"]), "viewer-import.zip")
+            if revision is not None and row["revision"] != revision:
+                raise HTTPException(409, "Обновите проект")
+            archive = import_archive(row["files"])
+            if fmt == "zip":
+                return download(archive, "viewer-import.zip")
+            model = versioned(row["model"])
+            return download(
+                zipped(
+                    {
+                        "manifest.json": manifest(),
+                        "DocViewer.html": offline(model),
+                        "architecture.json": json.dumps(
+                            model, ensure_ascii=False, indent=2
+                        ),
+                        "viewer-import.zip": archive,
+                        **{
+                            "services/" + path: text
+                            for path, text in row["files"].items()
+                        },
+                    }
+                ),
+                "DocViewer-project.zip",
+            )
         if project:
             data = projects.read(project)
             if revision and data["revision"] != revision:

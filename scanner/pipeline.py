@@ -82,9 +82,12 @@ def settings(group, configs, env):
 
 
 def analyze(root, out, home, state, args, warnings):
-    sources = dict(files(root, {out, home}, warnings))
+    progress = getattr(args, "progress", None)
+    sources = dict(files(root, {out, home}, warnings, progress))
+    if progress:
+        progress("Разбор конфигурации", f"Прочитано файлов · {len(sources)}")
     cfgs, compose, contracts, container_names = scan_config(
-        sources, args.profile, warnings
+        sources, args.profile, warnings, progress
     )
     groups = discover(sources, compose, root, warnings)
     previous = load(state / "scan-state.json") if args.incremental else {}
@@ -104,11 +107,18 @@ def analyze(root, out, home, state, args, warnings):
     for ext in {p.suffix for p in sources} & LANGS.keys():
         if not parser(ext):
             warnings.append(f"{ext} — Tree-sitter недоступен, использованы шаблоны")
-    for path, group in track(
-        groups.items(), description="Анализ проектов", disable=args.non_interactive
+    total = sum(len(group) for group in groups.values())
+    done = 0
+    for group_index, (path, group) in enumerate(
+        track(
+            groups.items(), description="Анализ проектов", disable=args.non_interactive
+        )
     ):
         shared_facts = []
         for p, t in group.items():
+            if progress:
+                progress("Анализ файлов", str(p), done, total)
+            done += 1
             shared_facts.extend(
                 {"kind": "endpoint", "source": str(p), "value": clean(op)}
                 for op in contracts[p]
@@ -119,7 +129,7 @@ def analyze(root, out, home, state, args, warnings):
                 continue
             stamp = digest(
                 [
-                    "v10",
+                    "v11",
                     t,
                     bool(parser(p.suffix)) if p.suffix in LANGS else False,
                     bool(sqlglot),
@@ -157,6 +167,8 @@ def analyze(root, out, home, state, args, warnings):
             )
             if not re.fullmatch(r"[A-Za-z0-9_][\w.-]{0,80}", ns):
                 ns = "public"
+            if progress:
+                progress("Разбор схемы БД · проекты", name, group_index, len(groups))
             dbschema = schema(
                 group, [f for f in facts if f["kind"] == "orm"], warnings, ns
             )
@@ -196,7 +208,9 @@ def analyze(root, out, home, state, args, warnings):
     result = {}
     evidence = []
     dbowners = defaultdict(list)
-    for sid, s in services.items():
+    for i, (sid, s) in enumerate(services.items()):
+        if progress:
+            progress("Связи сервисов", sid, i, len(services))
         assemble(
             sid,
             s,
@@ -363,6 +377,20 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
                 f["route"] = (
                     f.get("endpoint") or (route if host else value.removeprefix(key))
                 ).split("?")[0]
+            if kind == "call" and key == "relative-url" and not proxies:
+                # Infer only a unique published contract, never a partial URL.
+                contract = f["method"] + " " + f["route"]
+                matches = [
+                    uid for uid, other in services.items() if contract in other["api"]
+                ]
+                if len(matches) == 1 and f["route"] not in {
+                    "",
+                    "/",
+                    "/health",
+                    "/status",
+                }:
+                    f["contract_target"] = matches[0]
+                    key = "contract:" + contract
             groups[kind, key].append(f)
         elif kind in ("access", "model_access"):
             name = f["name"] if kind == "access" else models.get(f["name"].lower())
@@ -382,7 +410,9 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
         if kind == "call":
             host = key.split(":")[0].split(".")[0]
             candidates = aliases.get(slug(key), set()) or aliases.get(slug(host), set())
-            internal = next(iter(candidates)) if len(candidates) == 1 else None
+            internal = rows[0].get("contract_target") or (
+                next(iter(candidates)) if len(candidates) == 1 else None
+            )
             if internal == sid:
                 continue
             result = internal
@@ -420,6 +450,9 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
                     protocol="REST" if f["method"] != "HTTP" else "HTTP",
                     endpoint=(f["method"] + " " + route).strip(),
                 )
+                if f.get("contract_target"):
+                    link["description"] = "По совпадению метода и пути API"
+                    origin = "contract"
                 if f.get("proxy"):
                     link["description"] = "Nginx → " + f["proxy"]
                     record(

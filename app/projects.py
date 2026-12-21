@@ -2,6 +2,7 @@
 
 import os
 import uuid
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
@@ -20,6 +21,51 @@ from .storage import engine, projects
 
 router = APIRouter(prefix="/api/projects")
 lock = Lock()
+progress_lock = Lock()
+scans = {}
+
+
+@contextmanager
+def scan_status(token):
+    if token is None:
+        yield None
+        return
+
+    def report(stage, current="", done=0, total=None):
+        with progress_lock:
+            scans[token] = {
+                "stage": stage,
+                "current": current,
+                "done": done,
+                "total": total,
+            }
+
+    with progress_lock:
+        if token in scans:
+            raise HTTPException(409, "Сканирование уже запущено")
+        scans[token] = None
+    try:
+        report("Ожидание сканирования")
+        yield report
+    finally:
+        with progress_lock:
+            scans.pop(token, None)
+
+
+@router.get("/progress/{token}")
+def progress(token: uuid.UUID):
+    with progress_lock:
+        return scans.get(token)
+
+
+def scanner_home():
+    return (
+        Path(os.environ.get("DOCVIEWER_HOME", "~/.docviewer-scanner"))
+        .expanduser()
+        .resolve()
+    )
+
+
 info = (
     projects.c.id,
     projects.c.name,
@@ -106,16 +152,12 @@ def read(pid: str):
     return {**versioned(row["model"]), "revision": row["revision"]}
 
 
-def scan(body, pid, revision):
+def scan(body, pid, revision, progress_id=None):
     root, _ = folder_path(body.folder.strip())
     name = body.name.strip()
     if not name or not body.folder.strip():
         raise HTTPException(422, "Укажите имя и папку")
-    home = (
-        Path(os.environ.get("DOCVIEWER_HOME", "~/.docviewer-scanner"))
-        .expanduser()
-        .resolve()
-    )
+    home = scanner_home()
     args = SimpleNamespace(
         profile="default",
         db_schema=body.db_schema,
@@ -129,9 +171,16 @@ def scan(body, pid, revision):
     out = root / OUTPUT
     try:
         with (
+            scan_status(progress_id) as report,
             lock,
             scan_project(
-                root, out, home, args, client="web", revision=revision + 1
+                root,
+                out,
+                home,
+                args,
+                client="web",
+                revision=revision + 1,
+                progress=report,
             ) as (model, files),
         ):
             store_project(name, root, body.db_schema, pid, revision, model, files)
@@ -167,16 +216,16 @@ def store_project(name, root, db_schema, pid, revision, model, files):
 
 
 @router.post("")
-def create(body: Project):
-    return scan(body, uuid.uuid4().hex, 0)
+def create(body: Project, progress_id: uuid.UUID | None = None):
+    return scan(body, uuid.uuid4().hex, 0, progress_id)
 
 
 @router.post("/{pid}/rescan")
-def rescan(pid: str):
+def rescan(pid: str, progress_id: uuid.UUID | None = None):
     old = get_row(pid)
-    return scan(Project.model_validate(dict(old)), pid, old["revision"])
+    return scan(Project.model_validate(dict(old)), pid, old["revision"], progress_id)
 
 
 @router.put("/{pid}")
-def update(pid: str, body: Project):
-    return scan(body, pid, get_row(pid)["revision"])
+def update(pid: str, body: Project, progress_id: uuid.UUID | None = None):
+    return scan(body, pid, get_row(pid)["revision"], progress_id)

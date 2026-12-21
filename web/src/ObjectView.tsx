@@ -1,4 +1,5 @@
 import { ArrowRight, Clock3, Eye, ListTree, Route } from "lucide-react";
+import ServiceEditor, { type Editor } from "./ServiceEditor";
 import Markdown from "react-markdown";
 import {
   byId,
@@ -11,6 +12,7 @@ import {
 
 type Props = {
   item: Item;
+  editor?: Editor;
   model: Model;
   choose: (uid: string) => void;
   hide: (uid: string) => void;
@@ -73,6 +75,7 @@ function describeLink(link: Link) {
 
 export default function ObjectView({
   item,
+  editor,
   model,
   choose,
   hide,
@@ -191,8 +194,11 @@ export default function ObjectView({
               .join(" · ")}
           </small>
           {item.owner && <p>Команда · {item.owner}</p>}
-          {item.description && item.description !== item.name && (
-            <p>{item.description}</p>
+          {editor ? (
+            <ServiceEditor item={item} editor={editor} />
+          ) : (
+            item.description &&
+            item.description !== item.name && <p>{item.description}</p>
           )}
           {item.missing && <p>Нет описания объекта</p>}
           {item.repository && /^https?:\/\//.test(item.repository) && (

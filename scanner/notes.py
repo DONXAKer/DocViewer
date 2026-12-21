@@ -1,0 +1,81 @@
+"""Only explicit, per-field overrides survive regeneration."""
+
+import re
+from pathlib import PurePosixPath
+
+import yaml
+
+from app.catalog import read_service, unpack
+from app.format import require_version
+
+from .common import load, yml
+
+EDITABLE = {"description", "domain", "owner", "repository"}
+
+
+def manual_changes(out, before, after):
+    """Use the verified import archive as the original YAML, including old v1 scans."""
+    if not isinstance(before, dict) or not before:
+        raise ValueError("Повреждён список файлов результата")
+    changed = sorted(
+        k for k in before.keys() | after.keys() if before.get(k) != after.get(k)
+    )
+    for name in changed:
+        if (
+            name not in before
+            or name not in after
+            or not re.fullmatch(r"services/[\w.-]+/service\.yaml", name)
+        ):
+            raise ValueError(
+                f"{out / name} — файлы изменены вручную. Сохраните копию или задайте --output"
+            )
+    original = unpack([("viewer-import.zip", (out / "viewer-import.zip").read_bytes())])
+    edits = {}
+    for name in changed:
+        path = PurePosixPath(name).relative_to("services")
+        if path not in original:
+            raise ValueError(f"{name} — отсутствует в ZIP")
+        current = (out / name).read_text(encoding="utf-8")
+        read_service(current, name)
+        old, new = yaml.safe_load(original[path]), yaml.safe_load(current)
+        keys = {
+            k
+            for k in old.keys() | new.keys()
+            if k not in old or k not in new or old[k] != new[k]
+        }
+        if not keys or not keys <= EDITABLE:
+            raise ValueError(
+                f"{out / name} — изменены вручную поля вне списка description, domain, owner и repository или оформление"
+            )
+        edits[path.parts[0]] = {k: new.get(k, "") for k in keys}
+    return edits
+
+
+def read_notes(out):
+    path = out / "service-notes.json"
+    if not path.exists():
+        return {}
+    data = load(path)
+    if (
+        not data
+        or not isinstance(data, dict)
+        or not isinstance(data.get("services"), dict)
+    ):
+        raise ValueError("Повреждены правки сервисов")
+    require_version(data.get("schema_version"), path)
+    for fields in data["services"].values():
+        if not isinstance(fields, dict) or any(
+            key not in EDITABLE or not isinstance(value, str)
+            for key, value in fields.items()
+        ):
+            raise ValueError("Недопустимые поля сервиса")
+    return data["services"]
+
+
+def apply_notes(files, notes):
+    result = files.copy()
+    for sid, fields in notes.items():
+        path = sid + "/service.yaml"
+        if path in result:
+            result[path] = yml({**yaml.safe_load(result[path]), **fields})
+    return result
