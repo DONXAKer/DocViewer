@@ -67,3 +67,41 @@ def test_scan_launcher_preserves_windows_path(monkeypatch, pick):
     call.assert_called_once_with(
         [sys.executable, "-m", "scanner", folder, "--incremental", "--open"]
     )
+
+
+@pytest.mark.parametrize("old", ["missing", "server", "frontend"])
+def test_launch_wont_reuse_incompatible_server(monkeypatch, old):
+    mock = MagicMock()
+
+    def get(url):
+        if url.endswith("/api/catalog"):
+            return launch.httpx.Response(200, json={"revision": 1, "nodes": []})
+        if url.endswith("/api/status"):
+            if old == "missing":
+                return launch.httpx.Response(404)
+            running = {
+                **launch.LOADED,
+                ("backend" if old == "server" else "frontend"): "old",
+            }
+            return launch.httpx.Response(
+                200, json={"running": running, "installed": launch.LOADED}
+            )
+        return launch.httpx.Response(200, text="<title>DocViewer</title>")
+
+    mock.return_value.__enter__.return_value.get.side_effect = get
+    monkeypatch.setattr(launch.httpx, "Client", mock)
+    browser = MagicMock()
+    monkeypatch.setattr(launch.webbrowser, "open", browser)
+    with pytest.raises(RuntimeError, match="Ctrl"):
+        launch.serve(None)
+    browser.assert_not_called()
+
+
+def test_status_distinguishes_files_on_disk(monkeypatch):
+    changed = {**launch.LOADED, "backend": "other"}
+    monkeypatch.setattr(main, "installed", lambda: changed)
+    with TestClient(main.app) as client:
+        response = client.get("/api/status")
+        assert response.json() == {"running": launch.LOADED, "installed": changed}
+        assert response.headers["cache-control"] == "no-store"
+        assert client.get("/app.js").headers["cache-control"] == "no-store"

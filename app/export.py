@@ -5,6 +5,7 @@ import re
 import zipfile
 from pathlib import Path
 
+from .analysis_data import report_text
 from .catalog import explore
 from .definitions import difference_report
 from .format import VERSION, manifest, tag_files, versioned
@@ -110,6 +111,7 @@ def markdown(model):
             "",
             n.get("description", ""),
             n.get("markdown", ""),
+            report_text(n["analysis"]) if n.get("analysis") else "",
             "",
         ]
         for k, v in n.items():
@@ -118,6 +120,7 @@ def markdown(model):
                 not in (
                     "description",
                     "markdown",
+                    "analysis",
                     "diagrams",
                     "fields",
                     "definitions",

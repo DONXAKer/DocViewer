@@ -11,15 +11,19 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from . import projects, service_editor
+from . import investigation, projects, schema_choices, service_editor
+from .analysis_data import artifacts
+from .build_info import LOADED, installed
 from .catalog import LIMIT, catalog, explore, merge, unpack
 from .export import DIST, ROOT, import_archive, markdown, offline, scope, zipped
 from .format import LEGACY_VERSION, VERSION, manifest, versioned
 from .importers.v1 import Service
+from .object_merge import MergeRequest
 from .storage import engine, latest, previews, versions
 
 app = FastAPI(title="DocViewer")
 app.include_router(projects.router)
+app.include_router(investigation.router)
 
 
 @app.middleware("http")
@@ -27,7 +31,14 @@ async def format_version(request, call_next):
     response = await call_next(request)
     if request.url.path.startswith("/api/"):
         response.headers["X-DocViewer-Schema-Version"] = str(VERSION)
+    if request.url.path in {"/", "/index.html", "/app.js", "/index.css", "/api/status"}:
+        response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.get("/api/status")
+def status():
+    return {"running": LOADED, "installed": installed()}
 
 
 def changes(old, new):
@@ -176,6 +187,35 @@ def describe_service(body: service_editor.Selection):
     return service_editor.describe(row, body)
 
 
+@app.post("/api/schema/suggest")
+def suggest_schema(body: schema_choices.Selection):
+    row = projects.get_row(body.project) if body.project else snapshot()
+    try:
+        return service_editor.suggest_column(row, body)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.patch("/api/schema")
+def edit_schema(body: schema_choices.Change):
+    try:
+        if body.project:
+            return service_editor.save_project(body)
+        return service_editor.save_catalog(body, engine, changes)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)[:280]) from exc
+
+
+@app.post("/api/objects/merge")
+def merge_objects(body: MergeRequest):
+    try:
+        if body.project:
+            return service_editor.save_project(body)
+        return service_editor.save_catalog(body, engine, changes)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)[:280]) from exc
+
+
 @app.patch("/api/services")
 def edit_service(body: service_editor.Edit):
     if body.project:
@@ -257,6 +297,7 @@ def export(
                             model, ensure_ascii=False, indent=2
                         ),
                         "viewer-import.zip": archive,
+                        **artifacts(model),
                         **{
                             "services/" + path: text
                             for path, text in row["files"].items()

@@ -1,4 +1,5 @@
 import io
+import json
 import zipfile
 
 import pytest
@@ -132,3 +133,93 @@ def test_web_rescan_clears_differences_and_logs_failure(shared, tmp_path, monkey
         assert "web shop" in log and "Ошибка" in log and "изменены вручную" in log
         assert "confidential data" not in log
     engine.dispose()
+
+
+def test_schema_decision_round_trip(shared, tmp_path, monkeypatch):
+    from app import service_editor
+    from scanner.review import AI
+
+    class Fake:
+        config = AI()
+        active = True
+        choice = 2
+
+        def request(self, path, payload):
+            context = payload["messages"][1]["content"]
+            assert "Order.java" not in context and "ручная заметка" not in context
+            assert "TEXT" in context and "String" in context
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"choice": self.choice, "reason": "Вариант ORM"}
+                            )
+                        }
+                    }
+                ]
+            }
+
+    fake = Fake()
+    monkeypatch.setattr(service_editor, "ModelClient", lambda *_: fake)
+    engine = create_engine("sqlite:///" + str(tmp_path / "schema.db"))
+    metadata.create_all(engine)
+    monkeypatch.setattr(projects, "engine", engine)
+
+    def table(data):
+        return next(n for n in data["nodes"] if n.get("name") == "orders")
+
+    def title(data):
+        return next(f for f in table(data)["fields"] if f["name"] == "title")
+
+    with TestClient(main.app) as c:
+        data = c.post(
+            "/api/projects", json={"folder": str(shared), "name": "Shop"}
+        ).json()
+        url = "/api/projects/" + data["id"]
+        body = {
+            "project": data["id"],
+            "revision": 1,
+            "table": table(data)["id"],
+            "field": "title",
+        }
+        comment = c.patch("/api/schema", json={**body, "note": "ручная заметка"})
+        assert comment.status_code == 200, comment.text
+        assert title(comment.json()) == title(data)
+        assert c.patch("/api/schema", json=body).status_code == 409
+        body["revision"] = 2
+        proposal = c.post("/api/schema/suggest", json=body)
+        assert proposal.json() == {"choice": 2, "reason": "Вариант ORM"}
+        fake.choice = 3
+        assert c.post("/api/schema/suggest", json=body).status_code == 502
+        assert c.get(url).json()["revision"] == 2
+        assert (
+            c.patch("/api/schema", json={**body, "field": "unknown"}).status_code == 422
+        )
+        column = {"type": "VARCHAR(80)", "keys": ["UK"], "mandatory": False}
+        saved = c.patch(
+            "/api/schema", json={**body, "column": column, "note": "ручная заметка"}
+        )
+        assert saved.status_code == 200, saved.text
+        out = shared / "docviewer-output"
+        assert "ручная заметка" in (out / "scan-report.md").read_text()
+        restored = catalog(
+            merge(
+                {},
+                unpack(
+                    [("viewer-import.zip", (out / "viewer-import.zip").read_bytes())]
+                ),
+            )
+        )
+        refreshed = c.post(url + "/rescan").json()
+        for result in (saved.json(), restored, refreshed):
+            assert title(result) == dict(column, name="title")
+            assert result["schema_decisions"][0]["note"] == "ручная заметка"
+        sql = shared / "warehouse/V1.sql"
+        sql.write_text(sql.read_text().replace("TEXT", "CHAR(15)"))
+        changed = c.post(url + "/rescan").json()
+        assert title(changed)["type"] == "CHAR(15)"
+        diff = next(d for d in table(changed)["differences"] if d["name"] == "title")
+        assert diff["stale"] and diff["decision"]["note"] == "ручная заметка"
+        reset = c.patch("/api/schema", json={**body, "revision": changed["revision"]})
+        assert reset.status_code == 200 and "schema_decisions" not in reset.json()

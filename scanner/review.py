@@ -23,7 +23,7 @@ class AI(BaseModel):
     model: str = "auto"
     api_key_env: str = "DOCVIEWER_AI_KEY"
     temperature: float = 0
-    timeout: float = Field(default=120, gt=0)
+    timeout: float = Field(default=120, gt=0, allow_inf_nan=False)
     retries: int = Field(default=2, ge=0, le=5)
     max_context_chars: int = Field(default=24000, ge=500)
     max_requests: int = Field(default=100, ge=0)
@@ -60,7 +60,11 @@ def local_settings():
     values = {}
     for line in path.read_text(encoding="utf-8-sig").splitlines():
         key, _, value = line.partition("=")
-        if key.strip() in {"DOCVIEWER_AI_URL", "DOCVIEWER_AI_MODEL"}:
+        if key.strip() in {
+            "DOCVIEWER_AI_URL",
+            "DOCVIEWER_AI_MODEL",
+            "DOCVIEWER_AI_TIMEOUT",
+        }:
             values[key.strip()] = value.strip().strip("\"'")
     return values
 
@@ -78,9 +82,15 @@ class ModelClient:
     ):
         self.interactive = interactive
         settings = load(home / "config.yaml").get("ai", {}) if enabled else {}
+        local = local_settings() if enabled else {}
+        if enabled and isinstance(settings, dict):
+            timeout = os.getenv("DOCVIEWER_AI_TIMEOUT") or settings.get(
+                "timeout", local.get("DOCVIEWER_AI_TIMEOUT")
+            )
+            if timeout is not None:
+                settings = {**settings, "timeout": timeout}
         cfg = AI.model_validate(settings)
         self.config = cfg
-        local = local_settings() if enabled else {}
         cfg.base_url = (
             base_url
             or os.getenv("DOCVIEWER_AI_URL")
@@ -157,7 +167,10 @@ class ModelClient:
         headers = {"Authorization": "Bearer " + token} if token else {}
         with httpx.Client(
             trust_env=False,
-            timeout=cfg.timeout if payload else min(5, cfg.timeout),
+            timeout=httpx.Timeout(
+                cfg.timeout if payload else min(5, cfg.timeout),
+                connect=min(5, cfg.timeout),
+            ),
             headers=headers,
         ) as client:
             response = client.request(

@@ -128,3 +128,104 @@ def test_nginx_specific_non_proxy_and_ambiguous_routes():
     assert proxy_target(routes, "/api/file") is None
     assert proxy_target(routes, "/api/details") is None
     assert proxy_target(routes, "/api/secret") is None
+
+
+def test_local_ports_java_and_rtk(tmp_path, monkeypatch):
+    root = tmp_path / "workspace"
+    monkeypatch.setenv("DOCVIEWER_HOME", str(tmp_path / "state"))
+
+    def put(name, text):
+        p = root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    put("web/package.json", '{"name":"web","scripts":{"dev":"vite"}}')
+    put(
+        "web/Config.ts",
+        "const baseUrl = (import.meta as ImportMeta & { env: Record<string, string> }).env.VITE_API || 'http://localhost:9000';",
+    )
+    put(
+        "web/api.ts",
+        """const raw = fetchBaseQuery({baseUrl});
+    const endpoints = {
+      byId: {query: (id) => `/items/${encodeURIComponent(id)}`},
+      add: {query: () => {return {url: '/items',method:'post',body: {}};}}
+    };""",
+    )
+    put("api/Dockerfile", "")
+    put("api/application.properties", "server.port=9000")
+    put("worker/Dockerfile", "")
+    put(
+        "worker/application.properties",
+        "backend.url=http://127.0.0.1:9000\napplication.rest-path.url=http://localhost:9000\napplication.rest-path.action=/store",
+    )
+    put(
+        "worker/Sender.java",
+        """@Value("${backend.url}") private String server;
+    String url = server + "/send/" + user.trim();
+    restTemplate.getForEntity(url,String.class);
+    restTemplate.postForEntity(new URI(restPath.getUrl() + restPath.getAction()), body, String.class);""",
+    )
+    put(
+        "init/compose.yaml",
+        "services:\n  init:\n    build: .\n    environment: {PG_HOST: db, PG_PORT: 5432, POSTGRES_DB: data}",
+    )
+    args = [str(root), "--non-interactive", "--no-ai", "--incremental"]
+    model = run(args)
+    assert model == run(args)
+    assert {e["endpoint"] for e in model["edges"] if e["target"] == "service:api"} == {
+        "GET /items/{id}",
+        "POST /items",
+        "GET /send/{user}",
+        "POST /store",
+    }
+    assert any(e["target"] == "db:db-5432-data" for e in model["edges"])
+    put("copy/Dockerfile", "")
+    put("copy/application.properties", "server.port=9000")
+    assert not any(e["kind"] == "call" for e in run(args)["edges"])
+    put("web/entrypoint.sh", 'export UPSTREAM="${UPSTREAM:-http://api:9000}"')
+    put(
+        "web/nginx.conf",
+        """location ^~ /api/items {
+      set $service ${UPSTREAM};
+      rewrite ^/api/(.*) /$1 break;
+      proxy_pass $service;
+    }""",
+    )
+    calls = [e for e in run(args)["edges"] if e["kind"] == "call"]
+    assert len(calls) == 2 and all(
+        e["source"] == "service:web" and e["target"] == "service:api" for e in calls
+    )
+
+
+def test_docker_spring_config_and_contract(tmp_path, monkeypatch):
+    root = tmp_path / "workspace"
+    monkeypatch.setenv("DOCVIEWER_HOME", str(tmp_path / "state"))
+    sender = root / "sender"
+    receiver = root / "sales" / "receiver"
+    sender.mkdir(parents=True)
+    receiver.mkdir(parents=True)
+    (sender / "Dockerfile").write_text('ENV SALES_HOST="https://sales.example.com/v1"')
+    (sender / "application.yaml").write_text("sales:\n  url: ${SALES_HOST}")
+    (sender / "Config.java").write_text(
+        '@ConfigurationProperties(prefix = "sales") public class SalesClientConfig {}'
+    )
+    (sender / "Client.java").write_text(
+        'restTemplate.postForEntity(new URI(salesClientConfig.getUrl() + "/" + type + "/order"), body, String.class);'
+    )
+    (receiver / "Dockerfile").touch()
+    (receiver / "Handler.java").write_text(
+        '@RequestMapping("/v1/{type:" + Types.REGEX + "}/order") class Controller { @PostMapping() void save() {} }'
+    )
+    args = [str(root), "--non-interactive", "--no-ai"]
+    calls = [e for e in run(args)["edges"] if e["kind"] == "call"]
+    assert len(calls) == 1 and calls[0]["target"] == "service:receiver"
+    assert calls[0]["endpoint"] == "POST /v1/{type}/order"
+    (sender / "Dockerfile").write_text(
+        'ENV SALES_HOST="https://unrelated.example.com/v1"'
+    )
+    assert all(
+        e["target"].startswith("external:")
+        for e in run(args)["edges"]
+        if e["kind"] == "call"
+    )

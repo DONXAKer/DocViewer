@@ -399,6 +399,11 @@ def rtk_calls(text, src):
             text,
         )
     }
+    if re.search(r"\bfetchBaseQuery\s*\(\s*\{\s*baseUrl\s*[,}]", text):
+        bases.add("${baseUrl}")
+    if "axiosBaseQuery" in text:
+        for m in re.finditer(r"url:\s*`\$\{(\w+)\}\$\{baseUrl\}\$\{url\}`", text):
+            bases.add("${" + m[1] + "}")
     if len(bases) != 1:
         return
     base = bases.pop()
@@ -413,15 +418,33 @@ def rtk_calls(text, src):
             client="RTK Query",
         )
 
+    def route(raw):
+        # Remove optional query expressions and keep just the path parameter names.
+        raw = re.split(r"\$\{\w+\s*\?|\?", raw)[0]
+        return re.sub(r"\$\{(?:encodeURIComponent\()?(\w+)[^}]*\}", r"{\1}", raw)
+
+    literal_pattern = r"""(?:`((?:\$\{[^}]*\}|\$(?!\{)|[^`$])*)`|["']([^"']+)["'])"""
     for query in re.finditer(r"\bquery\s*:\s*(?:\([^()]*\)|\w+)\s*=>\s*\(?\s*", text):
         body = text[query.end() : query.end() + 2000]
-        if literal := re.match(QUOTED, body):
-            yield call(query.start(), literal[1], "GET")
-        elif obj := re.match(r"\{([^{}]*)\}", body):
-            url = re.search(r"\burl\s*:\s*" + QUOTED, obj[1])
-            method = re.search(r"\bmethod\s*:\s*" + QUOTED, obj[1])
+        body = re.sub(r"^\{\s*return\s+", "", body)
+        if literal := re.match(literal_pattern, body):
+            yield call(query.start(), route(literal[1] or literal[2] or ""), "GET")
+        elif body.startswith("{"):
+            head = re.split(
+                r"\}\s*\)?\s*[,;]\s*(?:\w+\s*:\s*(?:build|builder)\.|\})|\n\s*\}\s*\)?\s*[,;]|\b(?:body|params|headers)\s*:",
+                body,
+                maxsplit=1,
+            )[0]
+            url = re.search(r"\burl\s*:\s*" + literal_pattern, head)
+            method = re.search(r"\bmethod\s*:\s*" + QUOTED, head)
             if url:
-                yield call(query.start(), url[1], method[1] if method else "GET")
+                yield call(
+                    query.start(),
+                    route(url[1] or url[2] or ""),
+                    method[1] if method else "GET",
+                )
+        elif re.match(r"path\s*;", body):
+            yield call(query.start(), "{path}", "GET")
 
     # A wrapper may take the URL as the first argument and set the method once
     # for every mutation. Count only referenced entries of a literal route map.
@@ -444,10 +467,59 @@ def rtk_calls(text, src):
             yield call(usage.start(), paths[usage[1]], method)
 
 
+def java_url(text, match):
+    arg = re.split(r"[,;]", text[match.start(2) : match.start(2) + 800], maxsplit=1)[
+        0
+    ].strip()
+    if re.fullmatch(r"\w+", arg):
+        definitions = list(
+            re.finditer(
+                r"\b(?:String|URI|var)\s+" + re.escape(arg) + r"\s*=\s*([^;]{1,800});",
+                text[: match.start()],
+            )
+        )
+        if not definitions or "}" in text[definitions[-1].end() : match.start()]:
+            return expression(arg)
+        arg = definitions[-1][1]
+    arg = re.sub(r"^new\s+URI\s*\(", "", arg)
+    if "+" not in arg and ".get" not in arg:
+        return expression(arg)
+    parts = []
+    for part in re.split(r"\s*\+\s*", arg):
+        if literal := re.match(QUOTED, part):
+            parts.append(literal[1])
+        elif getter := re.fullmatch(r"(\w+)(?:\.get(\w+)\(\))?\.get(\w+)\(\)\)?", part):
+            section = getter[2] or getter[1]
+            parts.append("${" + section + "." + getter[3] + "}")
+        elif name := re.match(r"(\w+)", part):
+            parts.append("{" + name[1] + "}" if parts else "${" + name[1] + "}")
+        else:
+            return expression(arg)
+    return "".join(parts).split("?")[0]
+
+
 def other_facts(text, path):
     ext = path.suffix
     text = mask(text, ext)
     src = lambda pos: f"{path}:{text.count(chr(10), 0, pos) + 1}"
+    if ext in {".java", ".kt"} and re.search(
+        r"\bimport\s+com\.pengrad\.telegrambot\.", text
+    ):
+        for listener in re.finditer(r"\.setUpdatesListener\s*\(", text):
+            yield fact(
+                "telegram",
+                src(listener.start()),
+                direction="in",
+                value="Получение обновлений Telegram",
+            )
+        for sender in re.finditer(r"\bSendMessage\s*\(", text):
+            if re.search(r"\.execute\s*\(", text):
+                yield fact(
+                    "telegram",
+                    src(sender.start()),
+                    direction="out",
+                    value="Отправка сообщений Telegram",
+                )
     if ext == ".proto":
         for m in re.finditer(r"\brpc\s+(\w+)", text):
             yield fact("endpoint", src(m.start()), value="gRPC " + m[1])
@@ -491,7 +563,7 @@ def other_facts(text, path):
         )
     for m in re.finditer(r"\b(?:db|database)\.collection\(" + QUOTED, text):
         yield fact("collection", src(m.start()), name=m[1])
-    if ext in LANGS and "fetchBaseQuery" in text:
+    if ext in LANGS and ("fetchBaseQuery" in text or "axiosBaseQuery" in text):
         yield from rtk_calls(text, src)
     if ext in LANGS:
         yield from schedules(text, ext, src)
@@ -512,10 +584,24 @@ def other_facts(text, path):
                     value=method.upper() + " " + registrations[0][1],
                 )
     feign = re.search(r"@FeignClient\s*\(([^)]*)\)", text)
-    base = re.search(r"@(?:RequestMapping|Controller)\(\s*" + QUOTED, text)
+    if ext in {".java", ".kt"}:
+        # Spring path constraints concatenated from a constant do not alter the route shape.
+        text = re.sub(r'\{(\w+):"\s*\+\s*[\w.]+\s*\+\s*"\}', r"{\1}", text)
+    base = re.search(
+        r"@(?:RequestMapping|Controller)\(\s*(?:(?:value|path)\s*=\s*)?" + QUOTED, text
+    )
+    if base and not feign:
+        for declaration in re.finditer(
+            r"@(Get|Post|Put|Delete|Patch)Mapping\s*\(\s*\)", text
+        ):
+            yield fact(
+                "endpoint",
+                src(declaration.start()),
+                value=declaration[1].upper() + " /" + base[1].strip("/"),
+            )
     routes = list(
         re.finditer(
-            r"(?i)(?:@|\bapp\.|\brouter\.)(get|post|put|delete|patch)(?:Mapping)?\s*\(\s*(?:value\s*=\s*)?"
+            r"(?i)(?:@|\bapp\.|\brouter\.)(get|post|put|delete|patch)(?:Mapping)?\s*\(\s*(?:(?:value|path)\s*=\s*)?"
             + QUOTED,
             text,
         )
@@ -561,7 +647,9 @@ def other_facts(text, path):
             yield fact(
                 "call",
                 src(m.start()),
-                target=expression(m[2]),
+                target=java_url(text, m)
+                if ext in {".java", ".kt"}
+                else expression(m[2]),
                 method=method,
             )
     patterns = [

@@ -19,8 +19,15 @@ export const kinds = {
   domain: ["Домены", Braces, "#2665bf"],
 } as const;
 export type Kind = keyof typeof kinds;
-type Column = { name: string; keys: string[]; type: string; mandatory: boolean };
+export type Column = {
+  name: string;
+  keys: string[];
+  type: string;
+  mandatory: boolean;
+};
 export type Item = {
+  analysis?: import("./Analysis").Report;
+  aliases?: string[];
   id: string;
   kind: Kind;
   name: string;
@@ -28,7 +35,12 @@ export type Item = {
   owner?: string;
   description?: string;
   endpoints?: string[];
-  schedules?: { name: string; schedule: string; zone: string; source: string }[];
+  schedules?: {
+    name: string;
+    schedule: string;
+    zone: string;
+    source: string;
+  }[];
   missing?: boolean;
   repository?: string;
   technology?: Record<string, string>;
@@ -46,12 +58,23 @@ export type Item = {
   differences?: {
     name: string;
     conflicting: boolean;
+    stale?: boolean;
+    decision?: { column: Omit<Column, "name"> | null; note: string };
     values: (Column & { definition: number })[];
   }[];
   markdown?: string;
   diagrams?: Record<string, string>;
 };
+export function schemaProgress(item: Item) {
+  const diffs = item.differences || [];
+  const done = diffs.filter((d) => d.decision?.column && !d.stale).length;
+  return done
+    ? "решено " + done + " из " + diffs.length
+    : "расхождений " + diffs.length;
+}
 export type Link = {
+  originalSource?: string;
+  originalTarget?: string;
   source: string;
   target: string;
   kind: string;
@@ -66,6 +89,7 @@ export type Link = {
   schema?: string;
 };
 export type Model = {
+  object_merges?: [string, string][];
   schema_version?: number;
   folders?: Record<string, string>;
   nodes: Item[];
@@ -144,9 +168,22 @@ export function domainView(m: Model) {
   const edges = m.edges
     .map((e) => ({
       ...e,
+      originalSource: e.source,
+      originalTarget: e.target,
       source: refs.get(e.source)!,
       target: refs.get(e.target)!,
     }))
     .filter((e) => e.source !== e.target);
   return { ...m, nodes: [...nodes.values()], edges };
+}
+
+export function edgeKey(e: Link) {
+  const pair = [e.source, e.target];
+  return encodeURIComponent(
+    JSON.stringify(
+      e.kind === "er"
+        ? [...pair, e.relationType, e.label, e.cardinality]
+        : pair,
+    ),
+  );
 }

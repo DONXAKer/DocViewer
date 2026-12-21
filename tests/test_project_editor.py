@@ -1,5 +1,6 @@
 import io
 import json
+import shutil
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -282,3 +283,426 @@ def test_local_model_settings_are_defaults(tmp_path, monkeypatch):
     (tmp_path / "config.yaml").write_text("ai:\n  model: other\n")
     assert review.ModelClient(tmp_path, []).config.model == "other"
     assert review.ModelClient(tmp_path, [], model="explicit").config.model == "explicit"
+
+
+def test_slow_router_timeout_and_errors(workspace, monkeypatch):
+    import httpx
+
+    client, root = workspace
+    pid = create(client, root)["id"]
+    payload = {"service": "service:backend", "project": pid, "revision": 1}
+    monkeypatch.delenv("DOCVIEWER_AI_TIMEOUT", raising=False)
+    monkeypatch.setattr(
+        review,
+        "local_settings",
+        lambda: {"DOCVIEWER_AI_MODEL": "local-model", "DOCVIEWER_AI_TIMEOUT": "1200"},
+    )
+
+    def delayed(self, request, **kwargs):
+        assert request.extensions["timeout"]["read"] == 1200
+        assert request.extensions["timeout"]["connect"] == 5
+        raise httpx.ReadTimeout("internal", request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", delayed)
+    r = client.post("/api/services/describe", json=payload)
+    assert r.status_code == 504
+    assert "1200 с" in r.json()["detail"]
+    assert "internal" not in r.text
+
+    def missing(self, request, **kwargs):
+        return httpx.Response(404, request=request, text="internal")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", missing)
+    r = client.post("/api/services/describe", json=payload)
+    assert r.status_code == 502 and "HTTP 404" in r.json()["detail"]
+    assert "internal" not in r.text
+
+
+def test_object_merge_rescan_export_and_undo(workspace):
+    client, root = workspace
+    pid = create(client, root)["id"]
+    url = "/api/objects/merge"
+    payload = {
+        "project": pid,
+        "revision": 1,
+        "source": "service:web",
+        "target": "service:backend",
+    }
+    assert (
+        client.post(url, json={**payload, "target": "service:web"}).status_code == 422
+    )
+    response = client.post(url, json=payload)
+    assert response.status_code == 200, response.text
+    assert client.post(url, json=payload).status_code == 409
+    model = response.json()
+    assert service(model)["aliases"] == ["service:web"]
+    assert not any(e["source"] == e["target"] for e in model["edges"])
+    out = root / "docviewer-output"
+    assert yaml.safe_load((out / "services/backend/service.yaml").read_text())[
+        "object_merges"
+    ] == [{"duplicate": "service:web", "primary": "service:backend"}]
+    assert (out / "services/web/service.yaml").exists()
+    changed = client.patch(
+        "/api/services",
+        json={
+            "project": pid,
+            "revision": 2,
+            "service": "service:backend",
+            "description": "Мои счета",
+        },
+    )
+    assert changed.status_code == 200, changed.text
+    second = client.post(f"/api/projects/{pid}/rescan").json()
+    assert service(second)["aliases"] == ["service:web"]
+    assert service(second)["description"] == "Мои счета"
+    restored = catalog(
+        merge(
+            {},
+            unpack([("viewer-import.zip", (out / "viewer-import.zip").read_bytes())]),
+        )
+    )
+    assert restored["nodes"] == second["nodes"]
+    assert restored["edges"] == second["edges"]
+    result = client.post(url, json={**payload, "revision": 4, "undo": True})
+    assert result.status_code == 200, result.text
+    assert service(result.json(), "web")
+    assert service(result.json())["description"] == "Мои счета"
+    assert any(
+        e["source"] == "service:web" and e["target"] == "service:backend"
+        for e in result.json()["edges"]
+    )
+
+
+def test_source_investigation_review_cache_export(workspace, monkeypatch):
+    client, root = workspace
+    api = root / "team/backend"
+    (api / "billing.py").write_text(
+        "def issue(): return 'invoice'\npassword = 'DONT_SEND'\n"
+    )
+    (api / "link.py").symlink_to(root / "apps/web/index.ts")
+    project = create(client, root)
+    calls = []
+    monkeypatch.setenv("DOCVIEWER_AI_MODEL", "test")
+
+    def request(self, path, payload):
+        content = payload["messages"][1]["content"]
+        assert (
+            "NOT_FOR_EXPORT" not in content
+            and "DONT_SEND" not in content
+            and "fetch(" not in content
+        )
+        calls.append(content)
+        if len(calls) % 2:
+            answer = {
+                "actions": [
+                    {"tool": "find_definition", "query": "issue"},
+                    {"tool": "read_file", "path": "../.env"},
+                    {"tool": "read_file", "path": "team/backend/link.py"},
+                ]
+            }
+        else:
+            assert "team/backend/billing.py:1 def issue" in content
+            link = {
+                "source": "service:backend",
+                "target": "service:web",
+                "label": "Счета",
+                "evidence": "team/backend/billing.py:1",
+            }
+            answer = {
+                "summary": "Выставляет счета",
+                "processes": ["Обработка счёта"],
+                "sources": ["team/backend/billing.py:1", "made-up:1"],
+                "connections": [
+                    {**link, "evidence": "bad:5"},
+                    link,
+                    {**link, "target": "service:unknown"},
+                ],
+            }
+        return {"choices": [{"message": {"content": json.dumps(answer)}}]}
+
+    monkeypatch.setattr(review.ModelClient, "request", request)
+    selection = {
+        "project": project["id"],
+        "object_id": "service:backend",
+        "revision": 1,
+    }
+    url = "/api/analysis/preview"
+    response = client.post(url, json=selection)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["report"]["sources"] == ["team/backend/billing.py:1"]
+    assert len(data["report"]["connections"]) == 1
+    assert client.post(url, json=selection).json()["reused"] == 2
+    assert len(calls) == 2
+    assert client.post(url, json={**selection, "refresh": True}).json()["reused"] == 0
+    assert len(calls) == 4
+    out = root / "docviewer-output"
+    report = out / "services/backend/ai-analysis.json"
+    assert not report.exists()
+    body = {**selection, "token": data["token"], "connections": [0]}
+    response = client.post("/api/analysis/apply", json=body)
+    assert response.status_code == 200, response.text
+    assert service(response.json())["description"] == "Billing"
+    assert any(e["kind"] == "confirmed" for e in response.json()["edges"])
+    assert client.post("/api/analysis/apply", json=body).status_code == 409
+    assert json.loads(report.read_text())["summary"] == "Выставляет счета"
+    rescan = client.post("/api/projects/" + project["id"] + "/rescan")
+    assert rescan.status_code == 200, rescan.text
+    assert service(rescan.json())["analysis"]["summary"] == "Выставляет счета"
+    assert any(e["kind"] == "confirmed" for e in rescan.json()["edges"])
+    exported = client.get("/api/export/project", params={"project": project["id"]})
+    with zipfile.ZipFile(io.BytesIO(exported.content)) as bundle:
+        assert "services/backend/business-processes.md" in bundle.namelist()
+        restored = catalog(
+            merge({}, unpack([("viewer-import.zip", bundle.read("viewer-import.zip"))]))
+        )
+        assert service(restored)["analysis"] == data["report"]
+        assert all(b"DONT_SEND" not in bundle.read(n) for n in bundle.namelist())
+
+    # A new computer has neither the original absolute path nor its scanner state.
+    moved = root.parent / "moved"
+    shutil.copytree(root, moved, ignore=shutil.ignore_patterns("link.py"))
+    monkeypatch.setenv("DOCVIEWER_PROJECTS", str(moved))
+    monkeypatch.setenv("DOCVIEWER_HOME", str(root.parent / "new-state"))
+    reopened = client.post(
+        "/api/projects", json={"name": "Transferred", "folder": str(moved)}
+    )
+    assert reopened.status_code == 200, reopened.text
+    assert service(reopened.json())["analysis"] == data["report"]
+    assert any(e["kind"] == "confirmed" for e in reopened.json()["edges"])
+
+
+def test_db_investigation_changed_sources(workspace, monkeypatch):
+    client, root = workspace
+    project = create(client, root)
+    db = next(n for n in project["nodes"] if n["kind"] == "db")
+    monkeypatch.setenv("DOCVIEWER_AI_MODEL", "demo")
+
+    def request(self, path, payload):
+        text = payload["messages"][1]["content"]
+        assert "invoices" in text and "CREATE TABLE" in text
+        answer = {"summary": "Содержит счета", "sources": ["team/backend/db.sql:1"]}
+        return {"choices": [{"message": {"content": json.dumps(answer)}}]}
+
+    monkeypatch.setattr(review.ModelClient, "request", request)
+    selection = {"project": project["id"], "object_id": db["id"], "revision": 1}
+    preview = client.post("/api/analysis/preview", json=selection).json()
+    sql = root / "team/backend/db.sql"
+    sql.write_text(sql.read_text() + "\n-- changed")
+    assert (
+        client.post(
+            "/api/analysis/apply", json={**selection, "token": preview["token"]}
+        ).status_code
+        == 409
+    )
+    other = client.post("/api/analysis/preview", json=selection).json()
+    assert other["reused"] == 0
+    result = client.post(
+        "/api/analysis/apply", json={**selection, "token": other["token"]}
+    )
+    assert result.status_code == 200, result.text
+    assert result.json()["analyses"][db["id"]]["summary"] == "Содержит счета"
+    assert list((root / "docviewer-output/databases").glob("*/ai-analysis.json"))
+
+
+def wait_job(client, job_id):
+    for _ in range(300):
+        job = client.get("/api/analysis/jobs/" + job_id).json()
+        if job["state"] not in {"queued", "running", "pausing"}:
+            return job
+        Event().wait(0.01)
+    pytest.fail("Background job did not finish")
+
+
+def test_staged_analysis_background_resume(workspace, monkeypatch):
+    client, root = workspace
+    api = root / "team/backend"
+    (api / "main.py").write_text(
+        'app=FastAPI()\n@app.get("/invoices")\ndef invoices(): return issue()\n'
+    )
+    (api / "billing.py").write_text("def issue(): return persist()\n")
+    (api / "repo.py").write_text("def persist(): return 42\n")
+    (api / "jobs.py").write_text(
+        "@app.task()\ndef handle(): return issue()\n@repeat_every(seconds=30)\ndef scheduled(): return issue()\n"
+    )
+    selection = {
+        "project": create(client, root)["id"],
+        "object_id": "service:backend",
+        "revision": 1,
+        "full": True,
+    }
+    started, release = Event(), Event()
+    calls = []
+
+    def request(self, path, payload):
+        query = payload["messages"][1]["content"]
+        calls.append(query)
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(5)
+        reference = next(
+            line.split()[0]
+            for line in query.splitlines()
+            if line.startswith("team/backend/") and ":" in line
+        )
+        answer = {"summary": "Проверены счета", "sources": [reference]}
+        return {"choices": [{"message": {"content": json.dumps(answer)}}]}
+
+    monkeypatch.setattr(review.ModelClient, "request", request)
+    monkeypatch.setenv("DOCVIEWER_AI_MODEL", "demo")
+    url = "/api/analysis/jobs"
+    try:
+        submitted = client.post(url, json=selection)
+        assert submitted.status_code == 202, submitted.text
+        job_id = submitted.json()["id"]
+        assert started.wait(3)
+        assert client.post(url, json=selection).json()["id"] == job_id
+        assert client.get(url, params={"project": "different"}).json() == []
+        saved = client.get(url, params={"project": selection["project"]}).json()[0]
+        assert saved["state"] == "running"
+        assert saved["status"]["total"] == 3
+        assert client.delete(url + "/" + job_id).json()["state"] == "pausing"
+    finally:
+        release.set()
+    assert wait_job(client, job_id)["state"] == "paused"
+    assert len(calls) == 1
+    assert "def persist()" in calls[0]
+    with TestClient(main.app) as another:
+        second = another.post(url, json=selection).json()["id"]
+    job = wait_job(client, second)
+    assert job["state"] == "ready", job
+    data = job["result"]
+    assert data["reused"] == 1
+    assert len(data["report"]["traces"]) == 3
+    assert data["report"]["coverage"] == {
+        "API": 1,
+        "Обработчики очередей": 1,
+        "Планировщики": 1,
+        "Схема и миграции": 1,
+        "Код и конфигурация": 1,
+    }
+    assert data["files"] == data["indexed"]
+    assert "Объедини результаты" in calls[-1]
+    result = client.post(
+        "/api/analysis/apply", json={**selection, "token": data["token"]}
+    )
+    assert result.status_code == 200, result.text
+    assert client.get(url, params={"project": selection["project"]}).json() == []
+    assert service(result.json())["analysis"]["traces"] == data["report"]["traces"]
+
+
+def test_bot_description_context_uses_confirmed_behavior(workspace):
+    from app.service_editor import service_context
+    from scanner.investigate import Explorer, index_sources
+    from scanner.staged import plan, trace
+
+    client, root = workspace
+    (root / "team/backend/Bot.java").write_text("""
+import com.pengrad.telegrambot.TelegramBot;
+class Bot {
+    void start() {
+        bot.setUpdatesListener(updates -> {
+            lookupCompany();
+            return 0;
+        });
+    }
+    void lookupCompany() {
+        bot.execute(new SendMessage(id, company));
+    }
+}
+""")
+    model = create(client, root)
+    item = service(model)
+    ctx = service_context(model, item)
+    assert any("external:telegram" in v and "Получение" in v for v in ctx["incoming"])
+    assert any("external:telegram" in v and "Отправка" in v for v in ctx["outgoing"])
+    assert "jobs" not in ctx and "domain" not in ctx
+    item["analysis"] = {
+        "summary": "Поиск компании",
+        "processes": ["Проверяет доступ"],
+        "sources": ["private.java:1"],
+    }
+    ctx = service_context(model, item)
+    assert ctx["approved_analysis"] == {
+        "summary": "Поиск компании",
+        "processes": ["Проверяет доступ"],
+    }
+    index = index_sources(root, model, item["id"], None)
+    entries, defs = plan(Explorer(index, model, item["id"]), None)
+    _, path, line = next(e for e in entries if e[1].endswith("Bot.java"))
+    assert "new SendMessage" in str(trace(index, defs, path, line, 8000))
+
+
+def test_auto_description_reads_code_rejects_map_boilerplate_and_saves_only_text(
+    workspace, monkeypatch
+):
+    client, root = workspace
+    (root / "team/backend/main.py").write_text(
+        'app=FastAPI()\n@app.get("/invoices")\ndef invoices(): return send_receipt()\n'
+    )
+    (root / "team/backend/billing.py").write_text(
+        "def send_receipt(): return send_mail()\n"
+    )
+    model = create(client, root)
+    selection = {"project": model["id"], "object_id": "service:backend", "revision": 1}
+    calls = []
+
+    def request(self, path, payload):
+        query = payload["messages"][1]["content"]
+        assert "NOT_FOR_EXPORT" not in query
+        if "Описание сервиса\n" in query:
+            assert "def send_receipt()" in query and "Отправка чека" in query
+            assert "ID карты" not in query
+            calls.append(query)
+            answer = {
+                "summary": "Входящих связей нет, список jobs пуст."
+                if len(calls) == 1
+                else "Отправляет клиенту чек по электронной почте.",
+                "sources": ["team/backend/billing.py:1"],
+            }
+        else:
+            refs = [
+                line.split()[0]
+                for line in query.splitlines()
+                if line.startswith("team/backend/") and ":" in line
+            ]
+            answer = {
+                "summary": "Выставление счетов",
+                "processes": ["Отправка чека"],
+                "sources": refs,
+            }
+        return {"choices": [{"message": {"content": json.dumps(answer)}}]}
+
+    monkeypatch.setattr(review.ModelClient, "request", request)
+    monkeypatch.setenv("DOCVIEWER_AI_MODEL", "test")
+    url = "/api/analysis/jobs"
+    started = client.post(url, json={**selection, "description": True, "full": True})
+    assert started.status_code == 202, started.text
+    job = wait_job(client, started.json()["id"])
+    assert job["state"] == "ready", job
+    assert len(calls) == 2
+    assert job["description"]
+    data = job["result"]
+    assert data["report"]["summary"] == "Отправляет клиенту чек по электронной почте."
+    assert data["excerpts"] == {
+        "team/backend/billing.py:1": "def send_receipt(): return send_mail()"
+    }
+    assert (
+        service(client.get("/api/projects/" + model["id"]).json())["description"]
+        == "Billing"
+    )
+    edit = "Отправляет покупателю чек по электронной почте."
+    result = client.post(
+        "/api/analysis/apply",
+        json={**selection, "token": data["token"], "edited_description": edit},
+    )
+    assert result.status_code == 200, result.text
+    assert service(result.json())["description"] == edit
+    assert "analysis" not in service(result.json())
+    assert result.json()["edges"] == model["edges"]
+    assert (
+        service(client.post("/api/projects/" + model["id"] + "/rescan").json())[
+            "description"
+        ]
+        == edit
+    )

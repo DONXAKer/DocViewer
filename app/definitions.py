@@ -72,7 +72,7 @@ def difference_report(table):
     lines.extend(
         [
             "",
-            "Первый вариант каждого поля использован на карте. Отсутствие поля в описании не означает, что оно удалено из БД.",
+            "По умолчанию используется первый вариант. Сохранённое решение имеет приоритет. Отсутствие поля в описании не означает, что оно удалено из БД.",
             "",
         ]
     )
@@ -86,4 +86,21 @@ def difference_report(table):
                 f"№{field['definition'] + 1} {field['type']} {required} {' '.join(field['keys'])}".strip()
             )
         lines.append(f"- {diff['name']} · " + " / ".join(variants))
+        if decision := diff.get("decision"):
+            if diff.get("stale"):
+                lines.append("  - Источники изменились. Проверьте прежнее решение.")
+            if column := decision.get("column"):
+                label = "Прежний вариант" if diff.get("stale") else "На карте"
+                lines.append(
+                    f"  - {label} · {column['type']} {' '.join(column['keys'])} · "
+                    + (
+                        "обязательное"
+                        if column["mandatory"]
+                        else "без отметки обязательности"
+                    )
+                )
+            if decision["note"]:
+                lines.append(
+                    "  - Комментарий · " + " ".join(decision["note"].splitlines())
+                )
     return lines + [""]

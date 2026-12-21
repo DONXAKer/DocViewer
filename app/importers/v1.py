@@ -5,7 +5,9 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ..analysis_data import Report
 from ..plant import parse
+from ..schema_choices import Decision
 
 Id = Annotated[str, Field(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$")]
 Access = list[Literal["read", "write"]]
@@ -41,11 +43,14 @@ class Dependency(Spec):
     service: Id | None = None
     external: Id | None = None
     protocol: str = "REST"
+    direction: Literal["in", "out"] = "out"
     description: str = ""
     endpoint: str = ""
 
     @model_validator(mode="after")
     def target(self):
+        if self.direction == "in" and not self.external:
+            raise ValueError("Входящее событие требует external")
         if bool(self.service) == bool(self.external):
             raise ValueError("Укажите service или external")
         return self
@@ -76,6 +81,11 @@ class Schedule(Spec):
     source: str = ""
 
 
+class ObjectMerge(Spec):
+    duplicate: str = Field(min_length=1)
+    primary: str = Field(min_length=1)
+
+
 class Service(Spec):
     schema_version: Literal[1] = 1
     id: Id
@@ -91,6 +101,9 @@ class Service(Spec):
     messaging: Messaging = Messaging()
     endpoints: list[str] = []
     schedules: list[Schedule] = []
+    ai_reports: dict[str, Report] = {}
+    schema_decisions: list[Decision] = Field(default_factory=list, max_length=5000)
+    object_merges: list[ObjectMerge] = Field(default_factory=list, max_length=500)
 
 
 def merge(previous, files, target, services):

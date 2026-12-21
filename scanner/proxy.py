@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 from .common import SECRET
 
 
-def proxy_routes(group):
+def proxy_routes(group, *, rewrites=None):
     configs = {
         p: re.sub(r"(?m)#[^\n]*", "", text)
         for p, text in group.items()
@@ -25,8 +25,16 @@ def proxy_routes(group):
                 dest = PurePosixPath(match[2])
                 copied[dest / source.name if match[2].endswith("/") else dest] = source
 
+    defaults = {}
+    for path, text in group.items():
+        if path.name == "entrypoint.sh":
+            for match in re.finditer(
+                r'(?m)^\s*(?:export\s+)?(\w+)="\$\{\1:-https?://([\w.:-]+)\}"', text
+            ):
+                defaults[match[1]] = match[2]
     routes = []
     for path, text in configs.items():
+        text = re.sub(r"\$\{(\w+)\}", lambda m: defaults.get(m[1], "$" + m[1]), text)
         for location in re.finditer(
             r"""\blocation\s+(?:(=|\^~|~)\s+)?["']?([^\s"'{}]+)["']?\s*\{([^{}]*)\}""",
             text,
@@ -45,11 +53,14 @@ def proxy_routes(group):
                     directives.append((target, configs[target]))
             variables = {}
             for _, block in directives:
-                variables.update(re.findall(r"\bset\s+\$(\w+)\s+([\w.:-]+);", block))
+                variables.update(
+                    re.findall(r"\bset\s+\$(\w+)\s+(?:https?://)?([\w.:-]+);", block)
+                )
             target = None
             for source, block in directives:
                 upstream = re.search(
-                    r"\bproxy_pass\s+https?://([^/;\s]+)(?:/[^;\s]*)?;", block
+                    r"\bproxy_pass\s+(?:https?://|(?=\$))([^/;\s]+)(?:/[^;\s]*)?;",
+                    block,
                 )
                 if not upstream:
                     continue
@@ -61,6 +72,12 @@ def proxy_routes(group):
                 ):
                     target = (host.lower(), str(path), str(source))
                 break
+            if rewrites is not None and target and mode in (None, "^~"):
+                rewrite = re.search(
+                    r"\brewrite\s+\^(/[\w/-]+)/\(\.\*\)\s+/\$1\s+break;", body
+                )
+                if rewrite and pattern.startswith(rewrite[1] + "/"):
+                    rewrites.append((rewrite[1], pattern, target))
             # Keep non-proxied locations too: a specific static or 404
             # location takes precedence over a broader proxied prefix.
             if mode == "~":
@@ -91,3 +108,14 @@ def proxy_target(routes, path):
         targets = matches[max(matches)]
         if len(targets) == 1:
             return next(iter(targets))
+
+
+def proxy_rewrite_target(rewrites, routes, route):
+    """Only invert literal prefix removal in the selected nginx location."""
+    targets = {
+        target
+        for prefix, pattern, target in rewrites
+        if (prefix + route).startswith(pattern)
+        and proxy_target(routes, prefix + route) == target
+    }
+    return next(iter(targets)) if len(targets) == 1 else None

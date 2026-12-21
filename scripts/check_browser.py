@@ -22,12 +22,26 @@ with sync_playwright() as p:
     page.locator(".box").filter(has_text="Order Service").wait_for()
     if len(sys.argv) > 2:
         page.screenshot(path=sys.argv[2])
+    edge = page.locator(
+        '.react-flow__edge[aria-label="service:orders → cache:redis · read/write"]'
+    )
+    edge.focus()
+    page.keyboard.press("Enter")
+    details = page.locator(".connection")
+    details.get_by_text("order:{id}").wait_for()
+    details.get_by_text("TTL · 300 с").wait_for()
+    assert page.locator(".box.active").count() == 2
+    page.keyboard.press("Escape")
+    details.wait_for(state="hidden")
     page.locator(".box").filter(has_text="Order Service").click()
     page.locator(".flow-jobs").get_by_text("expireUnpaidOrders").wait_for()
     page.locator(".flow-peer").filter(has_text="POST /orders").wait_for()
     page.locator(".flow-target").filter(has_text="orders-db").click()
     page.get_by_text("Открыть ER", exact=False).click()
     page.locator(".field").filter(has_text="user_id").first.wait_for()
+    page.locator(".er-label").filter(has_text="ORM").click()
+    details.get_by_text("order_id").wait_for()
+    page.get_by_label("Закрыть детали связи").click()
     page.get_by_placeholder("Сервис, таблица, поле").fill("total_amount")
     page.locator(".catalog .item").click()
     page.locator(".inspect").get_by_text("Report Service", exact=False).first.wait_for()

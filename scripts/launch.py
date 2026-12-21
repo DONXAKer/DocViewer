@@ -13,6 +13,8 @@ from threading import Thread
 import httpx
 import uvicorn
 
+from app.build_info import LOADED
+
 HOST = "127.0.0.1"
 
 
@@ -23,17 +25,34 @@ def ready(url):
             if page.status_code != 200 or "<title>DocViewer" not in page.text:
                 return False
             catalog = client.get(url + "api/catalog")
-            return (
-                catalog.status_code == 200
-                and {"revision", "nodes"} <= catalog.json().keys()
-            )
+            if (
+                catalog.status_code != 200
+                or not {"revision", "nodes"} <= catalog.json().keys()
+            ):
+                return False
+            status = client.get(url + "api/status")
+            info = status.json() if status.status_code == 200 else {}
+            if (
+                info.get("running") != LOADED
+                or info.get("installed") != LOADED
+                or not LOADED["frontend"]
+            ):
+                raise RuntimeError(
+                    f"На {url} запущена другая сборка DocViewer. Остановите прежний сервер в его терминале (Ctrl+C), затем повторите запуск."
+                )
+            return True
     except (httpx.HTTPError, ValueError, AttributeError):
         return False
 
 
 def open_when_ready(url):
     for _ in range(60):
-        if ready(url):
+        try:
+            available = ready(url)
+        except RuntimeError as exc:
+            print(exc)
+            return
+        if available:
             print(f"DocViewer запущен на {url}. Для остановки нажмите Ctrl+C.")
             webbrowser.open(url)
             return
@@ -76,10 +95,13 @@ def serve(folder):
 
 def choose_folder():
     try:
-        from tkinter import Tk, filedialog
+        from tkinter import TclError, Tk, filedialog
     except ImportError:
         return input("Укажите папку проекта · ").strip().strip('"')
-    window = Tk()
+    try:
+        window = Tk()
+    except TclError:
+        return input("Укажите папку проекта · ").strip().strip('"')
     window.withdraw()
     try:
         return filedialog.askdirectory(
@@ -96,7 +118,7 @@ def main():
     args = parser.parse_args()
     if not all(
         (Path("web/dist") / name).is_file()
-        for name in ("app.js", "index.html", "index.css")
+        for name in ("app.js", "index.html", "index.css", "build.txt")
     ):
         sys.exit("Соберите интерфейс по разделу Windows в README.md")
     if args.action == "serve":
@@ -114,7 +136,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         sys.exit(str(exc))
     except KeyboardInterrupt:
         sys.exit(130)

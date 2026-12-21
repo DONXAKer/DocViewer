@@ -7,11 +7,13 @@ from pathlib import PurePosixPath as Path
 
 import networkx as nx
 
-from .definitions import reconcile
+from .analysis_data import attach_reports
 from .format import VERSION, check_manifest
 from .importers import merge, read_service
 from .importers.v1 import Service
+from .object_merge import apply_rules
 from .plant import parse
+from .schema_choices import apply_decisions
 
 __all__ = ["LIMIT", "Service", "catalog", "explore", "merge", "read_service", "unpack"]
 
@@ -76,6 +78,9 @@ def catalog(docs):
     nodes, edges, warnings = {}, {}, []
     definitions = defaultdict(list)
     migration_links = set()
+    decisions = {}
+    rules = []
+    reports = {}
 
     def node(uid, kind, name, **details):
         nodes[uid] = dict(id=uid, kind=kind, name=name, **details)
@@ -86,6 +91,10 @@ def catalog(docs):
 
     for key, files in sorted(docs.items()):
         s = read_service(files["service.yaml"], key + "/service.yaml")
+        reports.update({uid: r.model_dump() for uid, r in s.ai_reports.items()})
+        for d in s.schema_decisions:
+            decisions[d.table, d.field] = d.model_dump()
+        rules.extend([r.duplicate, r.primary] for r in s.object_merges)
         sid = "service:" + key
         node(
             sid,
@@ -106,10 +115,11 @@ def catalog(docs):
             dest = "service:" + d.service if d.service else "external:" + d.external
             if d.external:
                 node(dest, "external", d.external)
+            sender, receiver = (dest, sid) if d.direction == "in" else (sid, dest)
             edge(
-                sid,
-                dest,
-                "call",
+                sender,
+                receiver,
+                "event" if d.direction == "in" else "call",
                 d.protocol,
                 endpoint=d.endpoint,
                 description=d.description,
@@ -184,9 +194,6 @@ def catalog(docs):
             for table in db.tables:
                 edge(sid, tid(table.name), "access", "/".join(table.access))
 
-    for uid, variants in definitions.items():
-        reconcile(nodes[uid], variants, warnings)
-
     # A different service may have supplied the physical FK for this ORM link.
     for key, item in list(edges.items()):
         if (
@@ -204,11 +211,16 @@ def catalog(docs):
                 db, schema, name = name.split(":", 2)
                 details = {"db": "db:" + db, "schema": schema, "fields": []}
             node(dest, kind, name, missing=True, **details)
-            warnings.append("Нет описания " + dest)
+    links = apply_rules(nodes, edges.values(), definitions, rules, warnings)
+    attach_reports(nodes, links, reports)
+    apply_decisions(nodes, decisions.values())
     return {
+        **({"schema_decisions": list(decisions.values())} if decisions else {}),
+        **({"analyses": reports} if reports else {}),
         "schema_version": VERSION,
         "nodes": list(nodes.values()),
-        "edges": list(edges.values()),
+        "edges": links,
+        **({"object_merges": rules} if rules else {}),
         "warnings": warnings,
     }
 

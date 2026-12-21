@@ -1,4 +1,6 @@
 import { ArrowRight, Clock3, Eye, ListTree, Route } from "lucide-react";
+import { Findings, StudyButton } from "./Analysis";
+import { MergeButton } from "./MergeObjects";
 import ServiceEditor, { type Editor } from "./ServiceEditor";
 import Markdown from "react-markdown";
 import {
@@ -13,6 +15,8 @@ import {
 type Props = {
   item: Item;
   editor?: Editor;
+  merge?: () => void;
+  study?: () => void;
   model: Model;
   choose: (uid: string) => void;
   hide: (uid: string) => void;
@@ -76,6 +80,8 @@ function describeLink(link: Link) {
 export default function ObjectView({
   item,
   editor,
+  merge,
+  study,
   model,
   choose,
   hide,
@@ -183,6 +189,11 @@ export default function ObjectView({
             <small>{labels[item.kind]}</small>
           </div>
           <h1>{item.name}</h1>
+          {item.aliases && (
+            <p>Объединены с этим объектом · {item.aliases.join(", ")}</p>
+          )}
+          {study && item.kind === "db" && <StudyButton open={study} />}
+          {merge && !editor && <MergeButton open={merge} />}
           <small>
             {[
               item.domain,
@@ -199,6 +210,12 @@ export default function ObjectView({
           ) : (
             item.description &&
             item.description !== item.name && <p>{item.description}</p>
+          )}
+          {item.analysis && (
+            <details className="saved-analysis">
+              <summary>Отчёт по исходникам</summary>
+              <Findings report={item.analysis} />
+            </details>
           )}
           {item.missing && <p>Нет описания объекта</p>}
           {item.repository && /^https?:\/\//.test(item.repository) && (

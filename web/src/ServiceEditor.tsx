@@ -1,9 +1,14 @@
-import { useState } from "react";
+import { StudyButton } from "./Analysis";
+import { MergeButton } from "./MergeObjects";
+import { useState, useEffect } from "react";
 import { Braces } from "lucide-react";
 import type { Item } from "./model";
 
 export type Editor = {
   services: Item[];
+  onStatus: (value: { waiting: boolean; failure: string }) => void;
+  merge: () => void;
+  study?: () => void;
   generate: () => Promise<string>;
   save: (fields: {
     description?: string;
@@ -27,6 +32,11 @@ export default function ServiceEditor({
   const [others, setOthers] = useState<string[]>([]);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const { onStatus } = editor;
+  useEffect(() => {
+    onStatus({ waiting: !!busy, failure: error });
+    return () => onStatus({ waiting: false, failure: "" });
+  }, [onStatus, busy, error]);
   const domains = [
     ...new Set(
       editor.services.map((s) => s.domain).filter((d): d is string => !!d),
@@ -54,12 +64,36 @@ export default function ServiceEditor({
   }
   return (
     <div className="service-editor">
+      {editor.study && (
+        <StudyButton
+          open={editor.study}
+          disabled={!!busy || changed || grouping || !!suggestion}
+        />
+      )}
+      <MergeButton
+        open={editor.merge}
+        disabled={!!busy || changed || grouping || !!suggestion}
+      />
       <div className="line">
         <label htmlFor="service-description">Описание</label>
-        <button disabled={!!busy} onClick={() => submit(true)}>
+        <button
+          disabled={!!busy || (!!editor.study && (changed || grouping))}
+          title={
+            editor.study && (changed || grouping)
+              ? "Сохраните или сбросьте изменения карточки"
+              : undefined
+          }
+          onClick={() => submit(true)}
+        >
           {busy === "generate" ? "Анализирую…" : "Сгенерировать с ИИ"}
         </button>
       </div>
+      {editor.study && (
+        <small>
+          ИИ изучит код и настройки через локальный API. Описание можно
+          проверить до сохранения.
+        </small>
+      )}
       <textarea
         id="service-description"
         rows={4}

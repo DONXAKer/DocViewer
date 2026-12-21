@@ -21,7 +21,14 @@ import {
   Waypoints,
   PanelLeft,
 } from "lucide-react";
+import Connection from "./Connection";
 import MapView from "./Map";
+import MergeObjects, { MergeButton } from "./MergeObjects";
+import Analysis, { JobList, useJobs } from "./Analysis";
+import UpdateStatus, {
+  restartHint,
+  checkGenerationServer,
+} from "./UpdateStatus";
 import ObjectView from "./ObjectView";
 import TableFields from "./TableFields";
 import {
@@ -33,6 +40,8 @@ import {
   describe,
   relation,
   domainView,
+  edgeKey,
+  schemaProgress,
   byId,
   walk,
 } from "./model";
@@ -55,6 +64,24 @@ type Version = {
 };
 async function api(url: string, options?: RequestInit) {
   const r = await fetch("/api/" + url, options);
+  if (
+    r.status === 405 ||
+    (r.status === 404 &&
+      url === "analysis/jobs" &&
+      options?.method === "POST" &&
+      !r.headers.get("X-DocViewer-Schema-Version"))
+  ) {
+    throw Error(
+      "Сервер не поддерживает " +
+        (options?.method || "GET") +
+        " /api/" +
+        url.split("?")[0] +
+        " (HTTP " +
+        r.status +
+        "). " +
+        restartHint,
+    );
+  }
   const data = await r.json();
   if (!r.ok)
     throw Error(
@@ -144,6 +171,7 @@ type Directory = { path: string; parent: string | null; children: string[] };
 function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [project, setProject] = useState("");
+  const jobs = useJobs(offline ? "" : project, api);
   const [name, setName] = useState("");
   const [dbSchema, setDbSchema] = useState("");
   const [editing, setEditing] = useState(false);
@@ -248,6 +276,16 @@ function App() {
   const [mode, setMode] = useState<
     "all" | "domains" | "er" | "impact" | "object"
   >("all");
+  const [selectedEdge, pickEdge] = useState("");
+  useEffect(() => pickEdge(""), [mode, project, model, id]);
+  useEffect(() => {
+    if (!selectedEdge) return;
+    const cancel = (e: KeyboardEvent) => {
+      if (e.key === "Escape") pickEdge("");
+    };
+    window.addEventListener("keydown", cancel);
+    return () => window.removeEventListener("keydown", cancel);
+  }, [selectedEdge]);
   const [anchor, setAnchor] = useState("");
   const [query, search] = useState("");
   const [kind, filter] = useState<Kind | "">("");
@@ -271,17 +309,26 @@ function App() {
   const [history, setHistory] = useState<Version[]>([]);
   const [target, setTarget] = useState("");
   const [busy, setBusy] = useState(false);
+  const [editorStatus, setEditorStatus] = useState({
+    failure: "",
+    waiting: false,
+  });
   const [left, setLeft] = useState(innerWidth > 740);
   const [loading, setLoading] = useState(!offline);
   const index = byId(model);
   const current = index.get(id);
+  const analysisJob = jobs.items.find(
+    (j) => j.object_id === id && !!j.description === (dialog === "describe"),
+  );
   const root = index.get(anchor);
   const services = model.nodes.filter(
     (n) => n.kind === "service" && !n.missing,
   );
   const protocols = [
     ...new Set(
-      model.edges.filter((e) => e.kind === "call").map((e) => e.label),
+      model.edges
+        .filter((e) => ["call", "event"].includes(e.kind))
+        .map((e) => e.label),
     ),
   ];
   const technologies = [
@@ -340,6 +387,7 @@ function App() {
     }
   }, [current, mode]);
   function choose(uid: string) {
+    pickEdge("");
     if (uid.startsWith("domain:")) {
       overview();
       setDomain(uid.slice(7));
@@ -433,6 +481,7 @@ function App() {
       [
         n.name,
         n.id,
+        ...(n.aliases || []),
         n.domain,
         n.owner,
         n.description,
@@ -551,7 +600,9 @@ function App() {
   const hasLogical = mode === "er" && edges.some((e) => !!e.relationType);
   if (hasLogical && !showLogical) edges = edges.filter((e) => !e.relationType);
   if (protocol && home)
-    edges = edges.filter((e) => e.kind === "call" && e.label === protocol);
+    edges = edges.filter(
+      (e) => ["call", "event"].includes(e.kind) && e.label === protocol,
+    );
   if (home && (domain || tech || protocol)) {
     const connected = new Set(edges.flatMap((e) => [e.source, e.target]));
     for (const uid of allowed)
@@ -561,6 +612,12 @@ function App() {
       )
         allowed.delete(uid);
   }
+  const selectedLinks = selectedEdge
+    ? edges.filter((e) => edgeKey(e) === selectedEdge)
+    : [];
+  useEffect(() => {
+    if (!selectedLinks.length) pickEdge("");
+  }, [selectedLinks.length]);
   const shown = {
     ...graph,
     edges,
@@ -608,6 +665,15 @@ function App() {
           {offline ? "Снимок" : demo ? "Демо" : "Редакция " + model.revision} ·
           Формат v{model.schema_version ?? 1}
         </span>
+        {!offline && (
+          <UpdateStatus
+            failure={error || editorStatus.failure || jobs.problem}
+            waiting={jobs.waiting || editorStatus.waiting}
+            scan={progress}
+            updated={selectedProject?.updated}
+            tasks={jobs.items}
+          />
+        )}
         <div className="grow" />
         {!offline && (
           <>
@@ -628,7 +694,7 @@ function App() {
                 onClick={() => scanProject(false)}
               >
                 <RefreshCw size={16} />
-                <span>{busy ? "Чтение…" : "Перечитать"}</span>
+                <span>{progress ? "Чтение…" : "Перечитать"}</span>
               </button>
             ) : (
               <>
@@ -702,6 +768,14 @@ function App() {
                 )}
               </div>
             )}
+            <JobList
+              items={jobs.items}
+              index={index}
+              open={(uid, description) => {
+                choose(uid);
+                modal(description ? "describe" : "study");
+              }}
+            />
             <div className="search">
               <Search size={16} />
               <input
@@ -759,7 +833,7 @@ function App() {
                     <div>
                       {n.schema}.{n.name}
                       <small>
-                        {n.db?.slice(3)} · полей {n.differences!.length}
+                        {n.db?.slice(3)} · {schemaProgress(n)}
                       </small>
                     </div>
                   </button>
@@ -853,6 +927,15 @@ function App() {
                       : "Влияние · ") + root?.name}
             </h2>
             <div className="grow" />
+            {home && !offline && !demo && !!model.object_merges?.length && (
+              <button
+                className="outline"
+                disabled={busy}
+                onClick={() => modal("undoMerge")}
+              >
+                Отменить объединение
+              </button>
+            )}
             {selectedProject && home && (
               <button
                 className="outline"
@@ -964,6 +1047,8 @@ function App() {
             <ObjectView
               key={[project, model.revision, current.id].join(":")}
               item={current}
+              study={project && !offline ? () => modal("study") : undefined}
+              merge={!offline && !demo ? () => modal("merge") : undefined}
               editor={
                 !offline &&
                 !demo &&
@@ -971,18 +1056,44 @@ function App() {
                 current.kind === "service"
                   ? {
                       services,
-                      generate: async () =>
-                        (
-                          await api("services/describe", {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({
-                              project,
-                              service: current.id,
-                              revision: model.revision,
-                            }),
-                          })
-                        ).description,
+                      onStatus: setEditorStatus,
+                      merge: () => modal("merge"),
+                      study: project ? () => modal("study") : undefined,
+                      generate: project
+                        ? async () => {
+                            await checkGenerationServer();
+                            const job = await api("analysis/jobs", {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({
+                                project,
+                                object_id: current.id,
+                                revision: model.revision,
+                                full: true,
+                                description: true,
+                              }),
+                            });
+                            if (!job.description)
+                              throw Error(
+                                "Сервер не поддерживает описание по исходникам. " +
+                                  restartHint,
+                              );
+                            jobs.sync(job);
+                            modal("describe");
+                            return "";
+                          }
+                        : async () =>
+                            (
+                              await api("services/describe", {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({
+                                  project,
+                                  service: current.id,
+                                  revision: model.revision,
+                                }),
+                              })
+                            ).description,
                       save: async (fields) => {
                         setBusy(true);
                         try {
@@ -1017,6 +1128,11 @@ function App() {
           ) : (
             <>
               <MapView
+                selectedEdge={selectedLinks.length ? selectedEdge : ""}
+                pickEdge={(uid) => {
+                  pickEdge(uid);
+                  if (uid && innerWidth <= 740) setLeft(false);
+                }}
                 toggleObject={toggleObject}
                 model={shown}
                 active={id}
@@ -1045,146 +1161,214 @@ function App() {
             </>
           )}
         </section>
-        {current && mode !== "object" && (
-          <aside className="inspect" key={current.id}>
-            <div className="line">
-              <ItemIcon n={current} />
-              <small>{describe(current)}</small>
-              <div className="grow" />
-              <button onClick={() => choose("")}>
-                <X size={17} />
+        {selectedLinks.length > 0 && mode !== "object" ? (
+          <Connection
+            key={selectedEdge}
+            links={selectedLinks}
+            model={{
+              ...visibleModel,
+              nodes: [
+                ...visibleModel.nodes,
+                ...shown.nodes.filter((n) => n.kind === "domain"),
+              ],
+            }}
+            choose={choose}
+            close={() => pickEdge("")}
+          />
+        ) : (
+          current &&
+          mode !== "object" && (
+            <aside className="inspect" key={current.id}>
+              <div className="line">
+                <ItemIcon n={current} />
+                <small>{describe(current)}</small>
+                <div className="grow" />
+                <button onClick={() => choose("")}>
+                  <X size={17} />
+                </button>
+              </div>
+              <h1>{current.name}</h1>
+              <code>{current.id}</code>
+              {current.aliases && (
+                <p>Объединены с этим объектом · {current.aliases.join(", ")}</p>
+              )}
+              {!offline && !demo && (
+                <MergeButton open={() => modal("merge")} disabled={busy} />
+              )}
+              <p>{current.description}</p>
+              {current.owner && <p>Команда · {current.owner}</p>}
+              {current.technology && (
+                <p>{Object.values(current.technology).join(" · ")}</p>
+              )}
+              {current.repository &&
+                /^https?:\/\//.test(current.repository) && (
+                  <a href={current.repository}>Репозиторий</a>
+                )}
+              {current.missing && <p>Добавьте описание при импорте.</p>}
+              <button className="primary row" onClick={() => goImpact(2)}>
+                <Network size={16} />
+                Анализ влияния
               </button>
-            </div>
-            <h1>{current.name}</h1>
-            <code>{current.id}</code>
-            <p>{current.description}</p>
-            {current.owner && <p>Команда · {current.owner}</p>}
-            {current.technology && (
-              <p>{Object.values(current.technology).join(" · ")}</p>
-            )}
-            {current.repository && /^https?:\/\//.test(current.repository) && (
-              <a href={current.repository}>Репозиторий</a>
-            )}
-            {current.missing && <p>Добавьте описание при импорте.</p>}
-            <button className="primary row" onClick={() => goImpact(2)}>
-              <Network size={16} />
-              Анализ влияния
-            </button>
-            {!current.db && (
-              <button
-                className="outline row"
-                onClick={() => {
-                  setMode("object");
-                  setAnchor(id);
-                }}
-              >
-                Открыть связи
-              </button>
-            )}
-            {current.kind === "service" && (
-              <button className="outline row" onClick={() => goImpact(1)}>
-                Окружение сервиса
-              </button>
-            )}
-            {current.db && (
-              <button
-                className="outline row"
-                onClick={() => {
-                  choose(current.db!);
-                  setAnchor(current.db!);
-                  setMode("er");
-                }}
-              >
-                ER · {index.get(current.db)?.name}
-              </button>
-            )}
-            {tables.length > 0 && (
-              <>
+              {!current.db && (
                 <button
                   className="outline row"
                   onClick={() => {
+                    setMode("object");
                     setAnchor(id);
+                  }}
+                >
+                  Открыть связи
+                </button>
+              )}
+              {current.kind === "service" && (
+                <button className="outline row" onClick={() => goImpact(1)}>
+                  Окружение сервиса
+                </button>
+              )}
+              {current.db && (
+                <button
+                  className="outline row"
+                  onClick={() => {
+                    choose(current.db!);
+                    setAnchor(current.db!);
                     setMode("er");
                   }}
                 >
-                  Открыть ER · {tables.length} таблиц
+                  ER · {index.get(current.db)?.name}
                 </button>
-                {tables.map((n) => (
+              )}
+              {tables.length > 0 && (
+                <>
                   <button
-                    className="row"
-                    key={n.id}
-                    onClick={() => choose(n.id)}
+                    className="outline row"
+                    onClick={() => {
+                      setAnchor(id);
+                      setMode("er");
+                    }}
                   >
-                    <ItemIcon n={n} />
-                    {n.schema}.{n.name}
+                    Открыть ER · {tables.length} таблиц
                   </button>
-                ))}
-              </>
-            )}
-            {current.fields && <TableFields table={current} />}
-            {(cycle.length > 0 ||
-              cycleModel.edges.some(
-                (e) => e.source === id && e.target === id,
-              )) && (
-              <details>
-                <summary>Есть цикл взаимодействий</summary>
-                {cycle.map((k) => (
-                  <button key={k} className="row" onClick={() => choose(k)}>
-                    {index.get(k)?.name}
-                  </button>
-                ))}
-              </details>
-            )}
-            {mode === "impact" && distances && (
-              <>
-                <h4>От {root?.name}</h4>
-                {[...distances].slice(1).map(([k, d]) => (
-                  <button key={k} className="row" onClick={() => choose(k)}>
-                    {index.get(k)?.name}
-                    <small>{d === 1 ? "Прямая" : "Косвенная · " + d}</small>
-                  </button>
-                ))}
-              </>
-            )}
-            {["in", "out"].map((side) => {
-              const links = related.filter((e) =>
-                side === "in" ? e.target === id : e.source === id,
-              );
-              return links.length ? (
-                <React.Fragment key={side}>
-                  <h4>
-                    {side === "in" ? "Входящие" : "Исходящие"} · {links.length}
-                  </h4>
-                  {links.map((e, i) => {
-                    const n = index.get(side === "in" ? e.source : e.target)!;
-                    return (
-                      <button
-                        className="row item"
-                        key={i}
-                        onClick={() => choose(n.id)}
-                      >
-                        <ItemIcon n={n} />
-                        <div>
-                          {n.name}
-                          <small>{relation(e)}</small>
-                        </div>
-                        <ChevronRight size={14} />
-                      </button>
-                    );
-                  })}
-                </React.Fragment>
-              ) : null;
-            })}
-            {Object.entries(current.diagrams || {}).map(([file, text]) => (
-              <details key={file}>
-                <summary>PlantUML · {file}</summary>
-                <pre>{text}</pre>
-              </details>
-            ))}
-            <Markdown skipHtml components={{ img: () => null }}>
-              {current.markdown}
-            </Markdown>
-          </aside>
+                  {tables.map((n) => (
+                    <button
+                      className="row"
+                      key={n.id}
+                      onClick={() => choose(n.id)}
+                    >
+                      <ItemIcon n={n} />
+                      {n.schema}.{n.name}
+                    </button>
+                  ))}
+                </>
+              )}
+              {current.fields && (
+                <TableFields
+                  key={project + ":" + current.id}
+                  table={current}
+                  editor={
+                    offline || demo
+                      ? undefined
+                      : {
+                          busy,
+                          onStatus: setEditorStatus,
+                          request: async (field, changes) => {
+                            if (changes) setBusy(true);
+                            try {
+                              const data = await api(
+                                changes ? "schema" : "schema/suggest",
+                                {
+                                  method: changes ? "PATCH" : "POST",
+                                  headers: {
+                                    "Content-Type": "application/json",
+                                  },
+                                  body: JSON.stringify({
+                                    project,
+                                    revision: model.revision,
+                                    table: current.id,
+                                    field,
+                                    ...changes,
+                                  }),
+                                },
+                              );
+                              if (changes) {
+                                setModel((prev) =>
+                                  prev === model ? data : prev,
+                                );
+                                if (project) setProjects(await api("projects"));
+                              }
+                              return data;
+                            } finally {
+                              if (changes) setBusy(false);
+                            }
+                          },
+                        }
+                  }
+                />
+              )}
+              {(cycle.length > 0 ||
+                cycleModel.edges.some(
+                  (e) => e.source === id && e.target === id,
+                )) && (
+                <details>
+                  <summary>Есть цикл взаимодействий</summary>
+                  {cycle.map((k) => (
+                    <button key={k} className="row" onClick={() => choose(k)}>
+                      {index.get(k)?.name}
+                    </button>
+                  ))}
+                </details>
+              )}
+              {mode === "impact" && distances && (
+                <>
+                  <h4>От {root?.name}</h4>
+                  {[...distances].slice(1).map(([k, d]) => (
+                    <button key={k} className="row" onClick={() => choose(k)}>
+                      {index.get(k)?.name}
+                      <small>{d === 1 ? "Прямая" : "Косвенная · " + d}</small>
+                    </button>
+                  ))}
+                </>
+              )}
+              {["in", "out"].map((side) => {
+                const links = related.filter((e) =>
+                  side === "in" ? e.target === id : e.source === id,
+                );
+                return links.length ? (
+                  <React.Fragment key={side}>
+                    <h4>
+                      {side === "in" ? "Входящие" : "Исходящие"} ·{" "}
+                      {links.length}
+                    </h4>
+                    {links.map((e, i) => {
+                      const n = index.get(side === "in" ? e.source : e.target)!;
+                      return (
+                        <button
+                          className="row item"
+                          key={i}
+                          onClick={() => choose(n.id)}
+                        >
+                          <ItemIcon n={n} />
+                          <div>
+                            {n.name}
+                            <small>{relation(e)}</small>
+                          </div>
+                          <ChevronRight size={14} />
+                        </button>
+                      );
+                    })}
+                  </React.Fragment>
+                ) : null;
+              })}
+              {Object.entries(current.diagrams || {}).map(([file, text]) => (
+                <details key={file}>
+                  <summary>PlantUML · {file}</summary>
+                  <pre>{text}</pre>
+                </details>
+              ))}
+              <Markdown skipHtml components={{ img: () => null }}>
+                {current.markdown}
+              </Markdown>
+            </aside>
+          )
         )}
       </main>
       {dialog && (
@@ -1204,6 +1388,10 @@ function App() {
                     history: "История изменений",
                     export: "Экспорт карты",
                     filter: "Слои карты",
+                    merge: "Объединить объекты",
+                    study: "Анализ исходников",
+                    describe: "Описание по исходникам",
+                    undoMerge: "Отменить последнее объединение",
                   }[dialog]
                 }
               </h2>
@@ -1212,6 +1400,58 @@ function App() {
                 <X size={19} />
               </button>
             </div>
+            {(dialog === "study" || dialog === "describe") &&
+              current &&
+              project && (
+                <Analysis
+                  key={[project, current.id, dialog, analysisJob?.id].join(":")}
+                  job={analysisJob}
+                  description={dialog === "describe"}
+                  sync={jobs.sync}
+                  close={() => modal("")}
+                  item={current}
+                  project={project}
+                  revision={model.revision}
+                  busy={busy}
+                  api={api}
+                  run={run}
+                  finish={(data) => {
+                    jobs.sync();
+                    setModel(data);
+                    modal("");
+                    void api("projects")
+                      .then(setProjects)
+                      .catch((e) => setError(String(e)));
+                  }}
+                />
+              )}
+            {(dialog === "merge" || dialog === "undoMerge") && (
+              <MergeObjects
+                model={model}
+                item={dialog === "merge" ? current : undefined}
+                busy={busy}
+                apply={(source, target, undo) =>
+                  run(async () => {
+                    const data = await api("objects/merge", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({
+                        project,
+                        revision: model.revision,
+                        source,
+                        target,
+                        undo,
+                      }),
+                    });
+                    setModel(data);
+                    modal("");
+                    overview();
+                    if (!undo) choose(target);
+                    if (project) setProjects(await api("projects"));
+                  })
+                }
+              />
+            )}
             {dialog === "project" && !progress && (
               <form
                 className="project-form"

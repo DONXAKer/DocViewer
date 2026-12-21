@@ -33,8 +33,8 @@ check_docviewer() {
 }
 
 if check_docviewer; then
-  open "$url"
-  exit 0
+  # The desktop launcher compares the loaded API with this installation.
+  exec .venv/bin/python -m scripts.launch serve
 fi
 if /usr/sbin/lsof -nP -iTCP:"$port" -sTCP:LISTEN; then
   echo "Порт $port уже занят, DocViewer на нём не отвечает. Проверьте процесс выше."

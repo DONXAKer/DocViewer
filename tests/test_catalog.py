@@ -209,3 +209,81 @@ def test_service_edits_create_catalog_revision(client):
     assert len(client.get("/api/search?q=Покупки").json()) == 2
     assert "Покупки" not in client.get("/api/catalog?revision=1").text
     assert "Принимает заказ" in client.get("/api/history").text
+
+
+def test_merge_catalog_objects(client):
+    seed(client)
+    url = "/api/objects/merge"
+    payload = {"revision": 1, "source": "external:bank-api", "target": "service:orders"}
+    assert (
+        client.post(url, json={**payload, "target": "db:orders-db"}).status_code == 422
+    )
+    response = client.post(url, json=payload)
+    assert response.status_code == 200, response.text
+    model = response.json()
+    assert any(
+        e["target"] == "service:orders" and e.get("endpoint") == "POST /charge"
+        for e in model["edges"]
+    )
+    assert not any(n["id"] == "external:bank-api" for n in model["nodes"])
+    assert client.get("/api/catalog").json() == model
+    assert (
+        client.post(url, json={**payload, "revision": 2, "undo": True}).status_code
+        == 200
+    )
+    assert len(client.get("/api/history").json()) == 3
+
+
+def test_merge_databases_and_tables(client):
+    apply(
+        client,
+        preview(
+            client,
+            """id: accounts
+databases:
+  - id: copy
+    tables: [{name: invoices, access: [read]}]
+  - id: main
+    tables: [{name: invoices, access: [read]}, {name: orders, access: [write]}]
+""",
+        ),
+    )
+    response = client.post(
+        "/api/objects/merge",
+        json={"revision": 1, "source": "db:copy", "target": "db:main"},
+    )
+    assert response.status_code == 200, response.text
+    model = response.json()
+    assert all(n.get("db", "db:main") == "db:main" for n in model["nodes"])
+    assert len([e for e in model["edges"] if e["kind"] == "access"]) == 2
+
+
+def test_defer_merge_when_primary_is_only_a_reference(client):
+    data = """id: front
+dependencies: [{service: api}]
+object_merges: [{duplicate: 'service:front', primary: 'service:api'}]
+"""
+    assert apply(client, preview(client, data)).status_code == 200
+    model = client.get("/api/catalog").json()
+    assert len(model["nodes"]) == 2
+    assert any("Объединение отложено" in message for message in model["warnings"])
+    assert apply(client, preview(client, "id: api")).status_code == 200
+    model = client.get("/api/catalog").json()
+    assert len(model["nodes"]) == 1
+    assert model["nodes"][0]["aliases"] == ["service:front"]
+
+
+def test_merge_table_definitions_and_restore(client):
+    seed(client)
+    url = "/api/objects/merge"
+    source = "table:orders-db:public:order_items"
+    target = "table:orders-db:public:orders"
+    original = client.get("/api/catalog").json()
+    payload = {"revision": 1, "source": source, "target": target}
+    merged = client.post(url, json=payload).json()
+    table = next(n for n in merged["nodes"] if n["id"] == target)
+    assert table["aliases"] == [source]
+    assert len(table["definitions"]) == 2
+    assert all(source not in (e["source"], e["target"]) for e in merged["edges"])
+    result = client.post(url, json={**payload, "revision": 2, "undo": True}).json()
+    assert result == {**original, "revision": 3}

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import networkx as nx
 
+from app.analysis_data import artifacts, with_reports
 from app.catalog import LIMIT, catalog, merge, unpack
 from app.definitions import difference_report
 from app.export import import_archive, offline
@@ -19,6 +20,8 @@ from app.format import (
     require_version,
     tag_files,
 )
+from app.object_merge import write_rules
+from app.schema_choices import write_decisions
 
 from .common import digest, dump, load, yml
 from .notes import apply_notes, manual_changes, read_notes
@@ -144,6 +147,14 @@ def destinations(root, out, folders, *, editing=False):
         yield notes, children, original
 
 
+def restore_annotations(out, files):
+    old = load(out / "architecture.json")
+    files = write_decisions(files, old.get("schema_decisions", []))
+    return with_reports(
+        write_rules(files, old.get("object_merges", [])), old.get("analyses", {})
+    )
+
+
 @contextmanager
 def publish(out, files, evidence, review, warnings, root, revision=1, progress=None):
     """Keep the previous output available for rollback through the caller's commit."""
@@ -154,7 +165,7 @@ def publish(out, files, evidence, review, warnings, root, revision=1, progress=N
         destinations(root, out, folders) as (notes, children, pending),
         _publish(
             out,
-            apply_notes(files, notes),
+            restore_annotations(out, apply_notes(files, notes)),
             evidence,
             review,
             warnings,
@@ -170,7 +181,7 @@ def publish(out, files, evidence, review, warnings, root, revision=1, progress=N
 
 
 @contextmanager
-def edit_services(root, row, edits):
+def edit_services(root, row, edits, rules=None, reports_update=None, decisions=None):
     """Update a published snapshot without scanning unrelated source changes."""
     out = root / OUTPUT
     with destinations(root, out, row["model"].get("folders", {}), editing=True) as (
@@ -183,19 +194,42 @@ def edit_services(root, row, edits):
         for sid, fields in edits.items():
             notes.setdefault(sid, {}).update(fields)
         files = apply_notes(row["files"], edits)
+        if rules is not None:
+            files = write_rules(files, rules)
+        if decisions is not None:
+            files = write_decisions(files, decisions)
+        if reports_update is not None:
+            files = with_reports(files, reports_update)
         archive = import_archive(files)
-        unpack([("viewer-import.zip", archive)])
-        model = {**row["model"], "revision": row["revision"] + 1}
-        model["nodes"] = [
-            {**node, **edits.get(node["id"][8:], {})}
-            if node["kind"] == "service"
-            else node
-            for node in model["nodes"]
-        ]
+        docs = merge({}, unpack([("viewer-import.zip", archive)]))
+        model = {
+            **catalog(docs),
+            "revision": row["revision"] + 1,
+            "folders": row["model"].get("folders", {}),
+        }
+        model["warnings"].extend(
+            w
+            for w in row["model"]["warnings"]
+            if not w.startswith(
+                ("Нет описания ", "Расхождения схем ·", "Объединение отложено ·")
+            )
+            and w not in model["warnings"]
+        )
         reports = {
             name: (out / name).read_text(encoding="utf-8")
             for name in ("evidence.json", "unresolved.yaml", "scan-report.md")
         }
+        if decisions is not None:
+            base = reports["scan-report.md"].split("\n## Расхождения схем\n", 1)[0]
+            reports["scan-report.md"] = (
+                base
+                + "\n## Расхождения схем\n\n"
+                + "".join(
+                    "\n".join(difference_report(n)) + "\n"
+                    for n in model["nodes"]
+                    if n.get("differences")
+                )
+            )
         with _write_all(
             out, root, model, files, archive, notes, reports, children, pending
         ):
@@ -289,6 +323,11 @@ def _write_all(
                 progress("Сохранение проектов", relative, i, len(children) + 1)
             subset = {k: v for k, v in files.items() if k.split("/", 1)[0] in ids}
             selected = {"service:" + sid for sid in ids}
+            selected.update(
+                n["id"]
+                for n in model["nodes"]
+                if selected.intersection(n.get("aliases", []))
+            )
             # Retain inbound calls and shared messaging channels in the local view.
             edges = [
                 e
@@ -315,9 +354,34 @@ def _write_all(
                     for e in model["edges"]
                     if e["source"] in keep and e["target"] in keep
                 ],
-                "folders": {uid: "." for uid in selected},
+                "folders": {"service:" + sid: "." for sid in ids},
                 "warnings": [],
             }
+            if model.get("object_merges"):
+                # Include only rules belonging to this part of the workspace.
+                local_ids = keep | {
+                    alias for n in snapshot["nodes"] for alias in n.get("aliases", [])
+                }
+                rules = [
+                    pair for pair in model["object_merges"] if set(pair) <= local_ids
+                ]
+                subset = write_rules(subset, rules)
+                if rules:
+                    snapshot["object_merges"] = rules
+                else:
+                    snapshot.pop("object_merges")
+            if model.get("schema_decisions"):
+                local_decisions = [
+                    d for d in model["schema_decisions"] if d["table"] in keep
+                ]
+                snapshot["schema_decisions"] = local_decisions
+                subset = write_decisions(subset, local_decisions)
+            if model.get("analyses"):
+                local_reports = {
+                    k: r for k, r in model["analyses"].items() if k in keep
+                }
+                snapshot["analyses"] = local_reports
+                subset = with_reports(subset, local_reports)
             subset_notes = {sid: notes[sid] for sid in ids if sid in notes}
             stack.enter_context(
                 _write(
@@ -358,9 +422,11 @@ def _write(out, root, model, files, archive, notes, reports, pending, workspace=
             "DocViewer.html": offline(model),
             "architecture.json": dump(model),
             "service-notes.json": dump({"schema_version": VERSION, "services": notes}),
+            **artifacts(model),
             **reports,
         }
         for name, value in extras.items():
+            (staging / name).parent.mkdir(parents=True, exist_ok=True)
             (staging / name).write_text(value, encoding="utf8")
         paths = {
             p.relative_to(staging).as_posix(): digest(p.read_bytes().hex())

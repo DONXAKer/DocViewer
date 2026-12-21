@@ -18,9 +18,17 @@ import {
   type EdgeProps,
 } from "@xyflow/react";
 import dagre from "dagre";
-import { kinds, describe, type Model, type Item } from "./model";
+import {
+  schemaProgress,
+  edgeKey,
+  kinds,
+  describe,
+  type Model,
+  type Item,
+} from "./model";
 import "@xyflow/react/dist/style.css";
 
+const PickEdge = createContext<(id: string) => void>(() => {});
 const Visibility = createContext<(uid: string) => void>(() => {});
 type Box = Node<
   { item: Item; active: boolean; distance?: number; vertical: boolean },
@@ -58,10 +66,7 @@ function BoxView({ data }: NodeProps<Box>) {
           <small>
             {describe(n)}
             {n.differences?.length ? (
-              <span className="schema-count">
-                {" "}
-                · расхождений {n.differences.length}
-              </span>
+              <span className="schema-count"> · {schemaProgress(n)}</span>
             ) : null}
           </small>
         </div>
@@ -86,6 +91,7 @@ function BoxView({ data }: NodeProps<Box>) {
 }
 // Route feedback paths around the graph instead of through intervening nodes.
 function Feedback({
+  id,
   sourceX: x,
   sourceY: y,
   targetX: u,
@@ -95,6 +101,7 @@ function Feedback({
   label,
   markerEnd,
 }: EdgeProps) {
+  const pick = useContext(PickEdge);
   const lane = Math.min(x, u, Number(data?.lane)) - 45;
   const path =
     "M " +
@@ -115,14 +122,19 @@ function Feedback({
     <>
       <BaseEdge path={path} markerEnd={markerEnd} style={style} />
       <EdgeLabelRenderer>
-        <div className="feedback" style={{ left: lane, top: (y + v) / 2 }}>
+        <button
+          onClick={() => pick(id)}
+          className="feedback nodrag nopan"
+          style={{ left: lane, top: (y + v) / 2 }}
+        >
           {label}
-        </div>
+        </button>
       </EdgeLabelRenderer>
     </>
   );
 }
 function Related({
+  id,
   sourceX: x,
   sourceY: y,
   targetX: u,
@@ -131,6 +143,7 @@ function Related({
   style,
   label,
 }: EdgeProps) {
+  const pick = useContext(PickEdge);
   const lane = Number(data?.offset || 0);
   const mx = (x + u) / 2,
     my = (y + v) / 2 + lane;
@@ -172,8 +185,9 @@ function Related({
     <>
       <BaseEdge path={path} style={style} />
       <EdgeLabelRenderer>
-        <span
-          className="er-label"
+        <button
+          onClick={() => pick(id)}
+          className="er-label nodrag nopan"
           style={{
             left: mx,
             top: x >= u ? my - 150 : my,
@@ -181,7 +195,7 @@ function Related({
           }}
         >
           {label}
-        </span>
+        </button>
       </EdgeLabelRenderer>
     </>
   );
@@ -189,13 +203,23 @@ function Related({
 const edgeTypes = { feedback: Feedback, related: Related };
 const nodeTypes = { box: BoxView };
 type Props = {
+  selectedEdge: string;
+  pickEdge: (id: string) => void;
   model: Model;
   active: string;
   choose: (id: string) => void;
   view: string;
   dist?: Map<string, number>;
 };
-function Board({ model, active, choose, view, dist }: Props) {
+function Board({
+  model,
+  active,
+  choose,
+  view,
+  dist,
+  selectedEdge,
+  pickEdge,
+}: Props) {
   const { fitView } = useReactFlow();
   const [layout, setLayout] = useState(0);
   const storage = "docviewer:v1:" + view;
@@ -225,22 +249,14 @@ function Board({ model, active, choose, view, dist }: Props) {
       const pair = JSON.stringify([e.source, e.target]);
       const er = e.kind === "er";
       const logical = !!e.relationType;
-      const id = er
-        ? JSON.stringify([
-            e.source,
-            e.target,
-            e.relationType,
-            e.label,
-            e.cardinality,
-          ])
-        : pair;
+      const id = edgeKey(e);
       const label = e.cardinality || e.label || e.kind;
       const old = grouped.get(id);
       if (old) {
         if (old.label !== label) old.label = "несколько";
         continue;
       }
-      const event = ["consume", "publish"].includes(e.kind);
+      const event = ["consume", "publish", "event"].includes(e.kind);
       const color = logical
         ? "#7850ae"
         : event
@@ -252,6 +268,8 @@ function Board({ model, active, choose, view, dist }: Props) {
         id,
         source: e.source,
         target: e.target,
+        ariaLabel: e.source + " → " + e.target + " · " + label,
+        interactionWidth: 24,
         type: er ? "related" : "default",
         label: logical
           ? (e.relationType === "orm" ? "ORM" : "Логика") + " · " + label
@@ -311,7 +329,25 @@ function Board({ model, active, choose, view, dist }: Props) {
     const t = setTimeout(() => fitView({ padding: 0.1, maxZoom: 1.15 }), 70);
     return () => clearTimeout(t);
   }, [key, layout, storage]);
-  const inspect = Boolean(active);
+  const selected = edges.find((e) => e.id === selectedEdge);
+  const highlighted = selected
+    ? edges.map((e) =>
+        e === selected
+          ? {
+              ...e,
+              selected: true,
+              markerEnd:
+                typeof e.markerEnd === "object"
+                  ? { ...e.markerEnd, color: "#195dba", width: 10, height: 10 }
+                  : e.markerEnd,
+              style: { ...e.style, stroke: "#195dba", strokeWidth: 3.2 },
+              labelStyle: { ...e.labelStyle, fill: "#fff" },
+              labelBgStyle: { fill: "#195dba" },
+            }
+          : e,
+      )
+    : edges;
+  const inspect = Boolean(active || selectedEdge);
   useEffect(() => {
     const t = setTimeout(() => fitView({ padding: 0.14, maxZoom: 1.15 }), 100);
     return () => clearTimeout(t);
@@ -320,15 +356,28 @@ function Board({ model, active, choose, view, dist }: Props) {
     () =>
       nodes.map((n) => ({
         ...n,
-        data: { ...n.data, active: n.id === active, distance: dist?.get(n.id) },
+        data: {
+          ...n.data,
+          active: selected
+            ? n.id === selected.source || n.id === selected.target
+            : n.id === active,
+          distance: dist?.get(n.id),
+        },
       })),
-    [nodes, active, dist],
+    [nodes, active, dist, selected],
   );
   return (
     <div className="board">
       <ReactFlow<Box>
         nodes={shown}
-        edges={edges}
+        edges={highlighted}
+        onEdgeClick={(_, e) => pickEdge(e.id)}
+        onPaneClick={() => pickEdge("")}
+        onEdgesChange={(changes) => {
+          for (const change of changes)
+            if (change.type === "select" && change.selected)
+              pickEdge(change.id);
+        }}
         onNodesChange={onNodesChange}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
@@ -375,7 +424,9 @@ export default function MapView(
   return (
     <ReactFlowProvider>
       <Visibility.Provider value={props.toggleObject}>
-        <Board {...props} />
+        <PickEdge.Provider value={props.pickEdge}>
+          <Board {...props} />
+        </PickEdge.Provider>
       </Visibility.Provider>
     </ReactFlowProvider>
   );

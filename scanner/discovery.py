@@ -110,7 +110,9 @@ def candidates(root, exclude, progress):
             if name.startswith(".") and name not in {".env.example", ".env.sample"}:
                 continue
             if (
-                name not in MARKERS | {"README.md", ".env.example", ".env.sample"}
+                name
+                not in MARKERS
+                | {"README.md", ".env.example", ".env.sample", "entrypoint.sh"}
                 and p.suffix not in SUFFIX
             ):
                 continue

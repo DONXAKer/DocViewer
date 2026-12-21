@@ -4,7 +4,7 @@ from collections import defaultdict
 from .code import LANGS, QUOTED, extract, parser
 from .common import SECRET, address, clean, digest, dump, load, save, slug, yml
 from .discovery import KAFKA_BROKERS, discover, files, identity, scan_config
-from .proxy import proxy_routes, proxy_target
+from .proxy import proxy_rewrite_target, proxy_routes, proxy_target
 from .review import Review
 from .schema import migration, schema, sqlglot
 
@@ -55,12 +55,28 @@ def settings(group, configs, env):
             }
         )
     for p, text in group.items():
+        if p.name == "Dockerfile":
+            for m in re.finditer(
+                r"""(?im)^\s*ENV\s+(\w+)\s*=\s*["']?(https?://[\w.:-]+(?:/[\w./-]*)?)["']?\s*$""",
+                text,
+            ):
+                if not SECRET.search(m[1] + m[2]):
+                    cfg.setdefault(m[1], m[2])
+        if p.suffix in {".java", ".kt"}:
+            for m in re.finditer(
+                r'@ConfigurationProperties\(\s*(?:prefix\s*=\s*)?"([\w.-]+)"\s*\)[^{};]{0,300}?\bclass\s+(\w+)',
+                text,
+            ):
+                for key in list(cfg):
+                    if key.startswith(m[1] + "."):
+                        cfg.setdefault(m[2].lower() + key[len(m[1]) :], cfg[key])
+    for p, text in group.items():
         if p.suffix not in LANGS.keys() | {".py"}:
             continue
         if p.suffix in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}:
             for m in re.finditer(
                 r"(?m)^\s*(?:export\s+)?(?:const|let|var)\s+(\w+)\s*(?::\s*string\s*)?=\s*"
-                r"(?:(?:import\.meta\.|process\.)?env\.(\w+)\s*(?:\|\||\?\?)\s*)?"
+                r"(?:(?:import\.meta\.|\(import\.meta\s+as\s+[^)\n]+\)\.|process\.)?env\.(\w+)\s*(?:\|\||\?\?)\s*)?"
                 + QUOTED,
                 text,
             ):
@@ -78,6 +94,14 @@ def settings(group, configs, env):
             text,
         ):
             cfg[m[2]] = m[1]
+    # Spring relaxed binding maps getRestTemplatePath().getUrl() to rest-template-path.url.
+    aliases = defaultdict(set)
+    for k, v in cfg.items():
+        if "." in k:
+            aliases[re.sub(r"[-_]", "", ".".join(k.split(".")[-2:])).lower()].add(v)
+    for k, values in aliases.items():
+        if len(values) == 1:
+            cfg.setdefault(k, next(iter(values)))
     return {k: resolve(v, cfg) for k, v in cfg.items() if not SECRET.search(k)}
 
 
@@ -129,7 +153,7 @@ def analyze(root, out, home, state, args, warnings):
                 continue
             stamp = digest(
                 [
-                    "v11",
+                    "v14",
                     t,
                     bool(parser(p.suffix)) if p.suffix in LANGS else False,
                     bool(sqlglot),
@@ -156,6 +180,10 @@ def analyze(root, out, home, state, args, warnings):
             if sid in services:
                 warnings.append(f"{path} — повтор идентификатора {sid}")
                 sid += "-" + digest([str(path), deployment])[:7]
+            port = cfg.get("server.port") or cfg.get("SERVER_PORT")
+            if port and port.isdigit():
+                for local in ("localhost", "127.0.0.1"):
+                    aliases[slug(local + ":" + port)].add(sid)
             for alias in (path.name, sid, name, deployment):
                 if alias:
                     aliases[slug(alias)].add(sid)
@@ -319,6 +347,19 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
         and not any(x in cfg["DB_HOST"] for x in "@/$")
     ):
         databases[slug(cfg["DB_HOST"] + "-" + cfg["DB_NAME"])] = ""
+    pg_host = cfg.get("PG_HOST") or cfg.get("PGHOST")
+    pg_name = cfg.get("POSTGRES_DB") or cfg.get("PGDATABASE")
+    pg_port = cfg.get("PG_PORT") or cfg.get("PGPORT") or "5432"
+    if (
+        pg_host
+        and pg_name
+        and pg_port.isdigit()
+        and re.fullmatch(r"[\w.-]+", pg_host + pg_name)
+        and not SECRET.search(pg_host + pg_name)
+    ):
+        dbid = slug(f"{pg_host}-{pg_port}-{pg_name}")
+        databases[dbid] = "PostgreSQL"
+        record("database", dbid, config_sources.get("POSTGRES_DB", prefix))
     if any(v.startswith("jdbc:") for v in cfg.values()) and not databases:
         warnings.append(sid + " — адрес БД не разрешён")
     links = []
@@ -327,7 +368,8 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
     cache_ops = set()
     models = {f["model"].lower(): f["name"] for f in facts if f["kind"] == "orm"}
     groups = defaultdict(list)
-    proxies = proxy_routes(s["group"])
+    rewrites = []
+    proxies = proxy_routes(s["group"], rewrites=rewrites)
     if s["api"]:
         spec["endpoints"] = s["api"]
     for f in facts:
@@ -341,8 +383,29 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
             }
             spec.setdefault("schedules", []).append(task)
             record(kind, task, f["source"])
+        elif kind == "telegram":
+            link = {
+                "external": "telegram",
+                "protocol": "Telegram Bot API",
+                "endpoint": f["value"],
+                "direction": f["direction"],
+            }
+            if link not in links:
+                links.append(link)
+            record(kind, link, f["source"])
         elif kind in ("call", "topic", "queue"):
-            value = resolve(f["target"], cfg)
+            raw = f["target"]
+            if f["source"].split(":")[0].endswith((".java", ".kt")):
+                raw = re.sub(
+                    r"\$\{([\w.]+)\}",
+                    lambda m: (
+                        "${" + m[1].lower() + "}"
+                        if m[1].lower() in cfg and m[1] not in cfg
+                        else m[0]
+                    ),
+                    raw,
+                )
+            value = resolve(raw, cfg)
             if f.get("client") == "RTK Query":
                 endpoint = f["endpoint"]
                 if endpoint.startswith(("http://", "https://")):
@@ -364,6 +427,19 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
                     host, config, snippet = proxy
                     f["proxy"] = host
                     f["via"] = list(dict.fromkeys([config, snippet]))
+                # Production proxy rules can disambiguate identical development ports.
+                if (
+                    re.fullmatch(r"(?:localhost|127\.0\.0\.1):\d+", host)
+                    and len(aliases.get(slug(host), set())) > 1
+                    and route.startswith("/")
+                    and (proxy := proxy_rewrite_target(rewrites, proxies, route))
+                    and aliases.get(slug(proxy[0].split(":")[0]), set())
+                    < aliases[slug(host)]
+                    and len(aliases.get(slug(proxy[0].split(":")[0]), set())) == 1
+                ):
+                    host, config, snippet = proxy
+                    f["proxy"] = host
+                    f["via"] = list(dict.fromkeys([config, snippet]))
                 if "@" in value and not host:
                     continue
                 if "$" in host:
@@ -377,12 +453,28 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
                 f["route"] = (
                     f.get("endpoint") or (route if host else value.removeprefix(key))
                 ).split("?")[0]
-            if kind == "call" and key == "relative-url" and not proxies:
+            if kind == "call" and (
+                (key == "relative-url" and not proxies)
+                or (
+                    "." in key
+                    and not aliases.get(slug(key))
+                    and not aliases.get(slug(key.split(".")[0]))
+                    and re.fullmatch(r"/[\w/-]+/\{\w+\}/[\w/-]+", f["route"])
+                )
+            ):
                 # Infer only a unique published contract, never a partial URL.
                 contract = f["method"] + " " + f["route"]
                 matches = [
                     uid for uid, other in services.items() if contract in other["api"]
                 ]
+                if key != "relative-url":
+                    # An unrelated external host can expose the same API as a local service.
+                    namespace = key.split(".")[0].lower()
+                    matches = [
+                        uid
+                        for uid in matches
+                        if namespace in {uid, *services[uid]["path"].parts}
+                    ]
                 if len(matches) == 1 and f["route"] not in {
                     "",
                     "/",
@@ -437,6 +529,9 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
                     )
                     origin = "user"
             if not result:
+                warnings.append(
+                    f"{sid} — не определён адрес вызова {clean(key)} · {locations[0]}"
+                )
                 continue
             target = (
                 {"external": slug(result[9:])}
@@ -450,6 +545,9 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
                     protocol="REST" if f["method"] != "HTTP" else "HTTP",
                     endpoint=(f["method"] + " " + route).strip(),
                 )
+                if re.fullmatch(r"(?:localhost|127\.0\.0\.1):\d+", key) and internal:
+                    link["description"] = "По локальному порту " + key
+                    origin = "port"
                 if f.get("contract_target"):
                     link["description"] = "По совпадению метода и пути API"
                     origin = "contract"
@@ -610,9 +708,13 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
             )
             for task in spec.get("schedules", [])
         ],
+        "Входящие события": [
+            d["endpoint"] for d in links if d.get("direction") == "in"
+        ],
         "Вызовы": [
             str(d.get("service", d.get("external"))) + " · " + d["endpoint"]
             for d in links
+            if d.get("direction") != "in"
         ],
         "Таблицы и операции": [
             t + " " + ", ".join(sorted(accesses[t]))

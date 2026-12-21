@@ -1,9 +1,252 @@
-import { useState } from "react";
-import type { Item } from "./model";
+import { useState, useEffect } from "react";
+import type { Item, Column } from "./model";
 
 const origin = { migration: "Миграция", orm: "ORM", diagram: "PlantUML" };
 
-export default function TableFields({ table }: { table: Item }) {
+type Diff = NonNullable<Item["differences"]>[number];
+type Editor = {
+  busy: boolean;
+  onStatus: (s: { waiting: boolean; failure: string }) => void;
+  request: (
+    field: string,
+    changes?: object,
+  ) => Promise<{ choice: number; reason: string }>;
+};
+type Value = Omit<Column, "name">;
+function properties({ type, mandatory, keys }: Value) {
+  return { type, mandatory, keys };
+}
+function Decision({
+  diff,
+  sources,
+  editor,
+  action,
+  pending,
+}: {
+  diff: Diff;
+  sources: NonNullable<Item["definitions"]>;
+  editor?: Editor;
+  action: (field: string, fn: () => Promise<void>) => void;
+  pending: string;
+}) {
+  const saved = diff.decision;
+  const [column, setColumn] = useState<Value | null>(
+    diff.stale ? null : saved?.column || null,
+  );
+  const [note, setNote] = useState(saved?.note || "");
+  const [ai, suggest] = useState<{ choice: number; reason: string }>();
+  const [mode, select] = useState(column ? "custom" : "");
+  const value = column || properties(diff.values[0]);
+  const busy = !!pending || editor?.busy;
+  const choose = (id: string) => {
+    select(id);
+    const variant = diff.values.find((v) => v.definition + 1 === Number(id));
+    setColumn(!id ? null : variant ? properties(variant) : value);
+  };
+  return (
+    <div className="schema-resolution">
+      {diff.stale && (
+        <p className="error">
+          Источники изменились. Проверьте прежнее решение
+          {saved?.column &&
+            " · " +
+              [
+                saved.column.type,
+                ...saved.column.keys,
+                saved.column.mandatory
+                  ? "обязательное"
+                  : "без отметки обязательности",
+              ].join(" ")}
+          . Оно не применяется.
+        </p>
+      )}
+      {!editor ? (
+        saved && <p>{saved.note}</p>
+      ) : (
+        <>
+          <button
+            title="Модель получит имена таблицы, поля, сервисов и варианты свойств поля"
+            className="outline"
+            disabled={busy}
+            onClick={() =>
+              action(diff.name, async () => {
+                suggest(undefined);
+                suggest(await editor.request(diff.name));
+              })
+            }
+          >
+            {pending === diff.name ? "Подождите…" : "Сравнить с ИИ"}
+          </button>
+          {ai && (
+            <div className="schema-advice">
+              <strong>
+                {ai.choice
+                  ? "ИИ предлагает вариант №" + ai.choice
+                  : "Недостаточно данных"}
+              </strong>
+              <p>{ai.reason}</p>
+              {!!ai.choice && (
+                <button
+                  disabled={busy}
+                  onClick={() => choose(String(ai.choice))}
+                >
+                  Выбрать №{ai.choice}
+                </button>
+              )}
+              {note.length + ai.reason.length + 1 <= 2000 &&
+                !note.includes(ai.reason) && (
+                  <button
+                    disabled={busy}
+                    onClick={() =>
+                      setNote([note, ai.reason].filter(Boolean).join("\n"))
+                    }
+                  >
+                    Добавить в комментарий
+                  </button>
+                )}
+            </div>
+          )}
+          <label>
+            Вариант для карты
+            <select
+              value={mode}
+              disabled={busy}
+              onChange={(e) => choose(e.target.value)}
+            >
+              <option value="">Автоматически</option>
+              {diff.values.map((v) => (
+                <option key={v.definition} value={v.definition + 1}>
+                  №{v.definition + 1} · {sources[v.definition].service} ·{" "}
+                  {v.type}
+                </option>
+              ))}
+              <option value="custom">Свой вариант</option>
+            </select>
+          </label>
+          {mode === "custom" && (
+            <>
+              <label>
+                Тип поля
+                <input
+                  type="text"
+                  maxLength={160}
+                  value={value.type}
+                  disabled={busy}
+                  onChange={(e) =>
+                    setColumn({ ...value, type: e.target.value })
+                  }
+                />
+              </label>
+              <div className="schema-flags">
+                {["PK", "FK", "UK"].map((k) => (
+                  <label key={k}>
+                    <input
+                      type="checkbox"
+                      disabled={busy}
+                      checked={value.keys.includes(k)}
+                      onChange={(e) =>
+                        setColumn({
+                          ...value,
+                          keys: e.target.checked
+                            ? [...value.keys, k]
+                            : value.keys.filter((x) => x !== k),
+                        })
+                      }
+                    />
+                    {k}
+                  </label>
+                ))}
+                <label>
+                  <input
+                    disabled={busy}
+                    type="checkbox"
+                    checked={value.mandatory}
+                    onChange={(e) =>
+                      setColumn({ ...value, mandatory: e.target.checked })
+                    }
+                  />
+                  Обязательное
+                </label>
+              </div>
+            </>
+          )}
+          <label>
+            Комментарий
+            <textarea
+              rows={3}
+              maxLength={2000}
+              value={note}
+              disabled={busy}
+              placeholder="Что известно об этом поле?"
+              onChange={(e) => setNote(e.target.value)}
+            />
+          </label>
+          <div className="schema-flags">
+            <button
+              className="primary"
+              disabled={busy || (column ? !column.type.trim() : !note.trim())}
+              onClick={() =>
+                action(diff.name, async () => {
+                  await editor.request(diff.name, { column, note });
+                })
+              }
+            >
+              {column ? "Сохранить решение" : "Сохранить комментарий"}
+            </button>
+            {saved && (
+              <button
+                disabled={busy}
+                onClick={() => {
+                  if (
+                    window.confirm(
+                      "Удалить решение и комментарий для поля " +
+                        diff.name +
+                        "?",
+                    )
+                  )
+                    action(diff.name, async () => {
+                      await editor.request(diff.name, {
+                        column: null,
+                        note: "",
+                      });
+                    });
+                }}
+              >
+                Сбросить
+              </button>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+export default function TableFields({
+  table,
+  editor,
+}: {
+  table: Item;
+  editor?: Editor;
+}) {
+  const [pending, wait] = useState("");
+  const [error, fail] = useState({ field: "", message: "" });
+  const status = editor?.onStatus;
+  useEffect(() => {
+    status?.({ waiting: !!pending, failure: error.message });
+  }, [status, pending, error]);
+  useEffect(() => () => status?.({ waiting: false, failure: "" }), [status]);
+  async function action(field: string, fn: () => Promise<void>) {
+    wait(field);
+    fail({ field: "", message: "" });
+    try {
+      await fn();
+    } catch (e) {
+      fail({ field, message: String(e) });
+    } finally {
+      wait("");
+    }
+  }
+
   const sources = table.definitions || [];
   const diffs = table.differences || [];
   const conflicts = diffs.filter((d) => d.conflicting).length;
@@ -31,8 +274,13 @@ export default function TableFields({ table }: { table: Item }) {
             ))}
           </details>
           <p>
-            Раскройте поле, чтобы сравнить описания. Приоритет у миграций, затем
-            у PlantUML и ORM.
+            Раскройте поле, чтобы сравнить описания. По умолчанию приоритет у
+            миграций, затем у PlantUML и ORM.
+          </p>
+          <p>
+            Решено ·{" "}
+            {diffs.filter((d) => d.decision?.column && !d.stale).length} из{" "}
+            {diffs.length}. Изменения касаются только карты.
           </p>
           {table.fields!.length > diffs.length && (
             <label>
@@ -65,9 +313,16 @@ export default function TableFields({ table }: { table: Item }) {
             <summary>
               {row}
               <small>
-                {diff.conflicting
-                  ? "Свойства различаются"
-                  : "Есть не во всех описаниях"}
+                {diff.stale
+                  ? "Проверить заново"
+                  : diff.decision?.column
+                    ? "Решено" +
+                      (diff.decision.note ? " · " + diff.decision.note : "")
+                    : diff.decision?.note
+                      ? "Комментарий · " + diff.decision.note
+                      : diff.conflicting
+                        ? "Свойства различаются"
+                        : "Есть не во всех описаниях"}
               </small>
             </summary>
             {sources.map((s, i) => {
@@ -75,9 +330,10 @@ export default function TableFields({ table }: { table: Item }) {
               return (
                 <div key={i} className="schema-source">
                   <span>
-                    {s.service} · {origin[s.origin]}
+                    №{i + 1} · {s.service} · {origin[s.origin]}
                   </span>
-                  {value === diff.values[0] && <strong>На карте</strong>}
+                  {(!diff.decision?.column || diff.stale) &&
+                    value === diff.values[0] && <strong>На карте</strong>}
                   <div>
                     {value
                       ? [
@@ -95,6 +351,19 @@ export default function TableFields({ table }: { table: Item }) {
                 </div>
               );
             })}
+            <Decision
+              key={JSON.stringify([diff.decision, diff.stale, diff.values])}
+              diff={diff}
+              sources={sources}
+              editor={editor}
+              action={action}
+              pending={pending}
+            />
+            {error.field === diff.name && (
+              <p role="alert" className="error">
+                {error.message}
+              </p>
+            )}
           </details>
         );
       })}
