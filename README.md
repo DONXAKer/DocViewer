@@ -4,9 +4,13 @@
 
 ## Скачать сборку
 
-Войдите на GitHub с доступом к приватному репозиторию. Откройте [Actions → DocViewer Portable](https://github.com/DONXAKer/DocViewer/actions/workflows/portable.yml), выберите успешный запуск и нажмите **Скачать DocViewer для Windows и macOS** в сводке или **DocViewer-Portable.zip** в разделе **Artifacts**. Распакуйте архив один раз. В папке DocViewer запустите **Start.cmd** на Windows или **Start.command** на macOS. Нужен Python 3.12 и интернет для первой установки зависимостей.
+**[Скачать DocViewer для Windows и macOS](https://github.com/DONXAKer/DocViewer/releases/latest/download/DocViewer-Portable.zip)** · [SHA-256](https://github.com/DONXAKer/DocViewer/releases/latest/download/DocViewer-Portable.zip.sha256) · [Все выпуски](https://github.com/DONXAKer/DocViewer/releases)
 
-Сборка запускается при каждом push в `main` и вручную через **Run workflow**. После сборки интерфейса, тестов и проверки распакованного архива GitHub хранит файл 30 дней. При отправке тега вида `v1.0.0` тот же ZIP и контрольная сумма SHA-256 публикуются также в [Releases](https://github.com/DONXAKer/DocViewer/releases). Выбирайте файл **DocViewer-Portable.zip** в разделе **Assets**.
+Войдите на GitHub с доступом к приватному репозиторию. Распакуйте архив один раз. В папке DocViewer запустите **Start.cmd** на Windows или **Start.command** на macOS. Нужен Python 3.12 и интернет для первой установки зависимостей.
+
+После каждого push в `main` GitHub Actions собирает приложение, запускает тесты, проверяет распакованный архив и публикует ZIP с контрольной суммой в Releases. Постоянная ссылка ведёт на последнюю сборку из `main`. Для тегов вида `v1.0.0` создаются отдельные выпуски. В разделе **Assets** выбирайте **DocViewer-Portable.zip**.
+
+Для ручной сборки откройте [Actions → DocViewer Portable](https://github.com/DONXAKer/DocViewer/actions/workflows/portable.yml) и выберите **Run workflow**. Ручной запуск оставляет ZIP в **Artifacts** на 30 дней и не создаёт выпуск.
 
 ## Перенос на другой компьютер
 

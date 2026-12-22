@@ -123,7 +123,11 @@ jobs:
           echo "Digest · `$DIGEST`" >> "$GITHUB_STEP_SUMMARY"
 
   release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    name: Publish ZIP to Releases
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -134,13 +138,33 @@ jobs:
         with:
           name: DocViewer-Portable.zip
           skip-decompress: true
-      - name: Publish tagged build
+      - name: Publish verified ZIP and checksum
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           unzip -tq DocViewer-Portable.zip
           sha256sum DocViewer-Portable.zip > DocViewer-Portable.zip.sha256
-          gh release create "$TAG" --verify-tag --title "DocViewer $TAG" --generate-notes \
-            DocViewer-Portable.zip DocViewer-Portable.zip.sha256
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            tag="main-${GITHUB_SHA:0:12}"
+            latest=false
+            head_sha=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+            if [[ "$head_sha" == "$GITHUB_SHA" ]]; then
+              latest=true
+            fi
+            options=(--target "$GITHUB_SHA" --latest="$latest" --title "DocViewer · $tag"
+                     --notes "Windows и macOS · сборка из main · $GITHUB_SHA")
+          else
+            tag="$GITHUB_REF_NAME"
+            options=(--verify-tag --latest=false --title "DocViewer $tag" --generate-notes)
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists, checking assets"
+            gh release download "$tag" --pattern 'DocViewer-Portable.zip*' --dir existing
+            (cd existing && sha256sum -c DocViewer-Portable.zip.sha256)
+          else
+            gh release create "$tag" "${options[@]}" DocViewer-Portable.zip DocViewer-Portable.zip.sha256
+          fi
+          echo "[Скачать DocViewer-Portable.zip]($GITHUB_SERVER_URL/$GH_REPO/releases/download/$tag/DocViewer-Portable.zip)" >> "$GITHUB_STEP_SUMMARY"
