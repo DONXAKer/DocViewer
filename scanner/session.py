@@ -10,6 +10,7 @@ from threading import get_ident
 from app.export import DIST
 
 from .common import clean, digest, slug
+from .discovery import source_stamp
 from .output import check_output, publish
 from .pipeline import analyze
 
@@ -58,12 +59,19 @@ def scan_project(root, out, home, args, *, client, revision=1, progress=None):
                     "Сначала соберите интерфейс: cd web && npm ci && npm run build"
                 )
             phase = "анализ"
+            stamp = source_stamp(root, {out, home}, progress)
             data = analyze(root, out, home, state, args, warnings)
             phase = "публикация"
             if getattr(args, "progress", None):
                 args.progress("Сохранение карты", out.name)
             with publish(
-                out, *data, warnings, root, revision=revision, progress=progress
+                out,
+                *data,
+                warnings,
+                root,
+                revision=revision,
+                progress=progress,
+                stamp=stamp,
             ) as (
                 model,
                 files,

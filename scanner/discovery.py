@@ -9,7 +9,7 @@ import yaml
 
 from app.format import OUTPUT
 
-from .common import SECRET, clean, slug
+from .common import SECRET, clean, digest, slug
 
 IGNORE = {
     ".git",
@@ -127,6 +127,17 @@ def candidates(root, exclude, progress):
             ):
                 continue
             yield p
+
+
+def source_stamp(root, exclude, progress=None):
+    """Match the scanner's input set without reading source contents on each poll."""
+    entries = []
+    for path in candidates(root, exclude, progress):
+        info = path.stat()
+        entries.append(
+            (path.relative_to(root).as_posix(), info.st_size, info.st_mtime_ns)
+        )
+    return digest(entries)
 
 
 def files(root, exclude, warnings, progress=None):

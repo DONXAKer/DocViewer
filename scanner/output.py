@@ -10,7 +10,7 @@ import networkx as nx
 from app.analysis_data import artifacts, with_reports
 from app.catalog import LIMIT, catalog, merge, unpack
 from app.definitions import difference_report
-from app.export import import_archive, offline
+from app.export import html_build, import_archive, offline
 from app.format import (
     LEGACY_VERSION,
     MARKDOWN_HEADER,
@@ -81,17 +81,23 @@ def _check_output(out, root):
                 continue
             if p.is_file() and p != out / ".docviewer-scan":
                 existing[p.relative_to(out).as_posix()] = digest(p.read_bytes().hex())
-        if existing != marker.get("files"):
-            return manual_changes(out, marker.get("files"), existing)
+        # A missing generated page is recoverable. Keep protecting edited files.
+        expected = marker.get("files")
+        if isinstance(expected, dict) and "DocViewer.html" not in existing:
+            expected.pop("DocViewer.html", None)
+        if existing != expected:
+            return manual_changes(out, expected, existing)
     return {}
 
 
 @contextmanager
-def destinations(root, out, folders, *, editing=False):
-    """Lock the parent and its managed children before reading overrides."""
-    out.parent.mkdir(parents=True, exist_ok=True)
+def destinations(root, out, folders, *, editing=False, inspect_only=False):
+    """Share publication checks with read-only HTML status probes."""
+    if not inspect_only:
+        out.parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as locks:
-        locks.enter_context(publication_lock(out))
+        if not inspect_only:
+            locks.enter_context(publication_lock(out))
         original = _check_output(out, root)
         pending = {sid: fields.copy() for sid, fields in original.items()}
         notes = read_notes(out)
@@ -101,6 +107,9 @@ def destinations(root, out, folders, *, editing=False):
                 if relative == ".":
                     continue
                 folder = root / relative
+                if inspect_only and not folder.exists() and not folder.is_symlink():
+                    # Removed services are detected by the input stamp.
+                    continue
                 if (
                     folder.resolve() != folder
                     or not folder.is_relative_to(root)
@@ -110,7 +119,8 @@ def destinations(root, out, folders, *, editing=False):
                 children.setdefault(folder, set()).add(uid[8:])
         for folder, ids in list(children.items()):
             child = folder / OUTPUT
-            locks.enter_context(publication_lock(child))
+            if not inspect_only:
+                locks.enter_context(publication_lock(child))
             if child.is_symlink() or (child / ".docviewer-scan").is_symlink():
                 raise ValueError(f"{child} — ссылка вместо папки результата")
             if child.exists() and (not child.is_dir() or any(child.iterdir())):
@@ -156,7 +166,9 @@ def restore_annotations(out, files):
 
 
 @contextmanager
-def publish(out, files, evidence, review, warnings, root, revision=1, progress=None):
+def publish(
+    out, files, evidence, review, warnings, root, revision=1, progress=None, stamp=None
+):
     """Keep the previous output available for rollback through the caller's commit."""
     folders = {
         "service:" + e["service"]: e["value"] for e in evidence if e["kind"] == "folder"
@@ -175,6 +187,7 @@ def publish(out, files, evidence, review, warnings, root, revision=1, progress=N
             children,
             pending,
             progress,
+            stamp,
         ) as result,
     ):
         yield result
@@ -249,6 +262,7 @@ def _publish(
     children,
     pending,
     progress,
+    stamp,
 ):
     files = tag_files(files)
     archive = import_archive(files)
@@ -305,7 +319,17 @@ def _publish(
         "scan-report.md": report,
     }
     with _write_all(
-        out, root, model, files, archive, notes, reports, children, pending, progress
+        out,
+        root,
+        model,
+        files,
+        archive,
+        notes,
+        reports,
+        children,
+        pending,
+        progress,
+        stamp,
     ):
         yield model, files
     print(summary)
@@ -314,7 +338,17 @@ def _publish(
 
 @contextmanager
 def _write_all(
-    out, root, model, files, archive, notes, reports, children, pending, progress=None
+    out,
+    root,
+    model,
+    files,
+    archive,
+    notes,
+    reports,
+    children,
+    pending,
+    progress=None,
+    stamp=None,
 ):
     with ExitStack() as stack:
         for i, (folder, (ids, local)) in enumerate(children.items()):
@@ -399,13 +433,26 @@ def _write_all(
         if progress:
             progress("Сохранение проектов", out.name, len(children), len(children) + 1)
         stack.enter_context(
-            _write(out, root, model, files, archive, notes, reports, pending)
+            _write(
+                out, root, model, files, archive, notes, reports, pending, stamp=stamp
+            )
         )
         yield
 
 
 @contextmanager
-def _write(out, root, model, files, archive, notes, reports, pending, workspace=None):
+def _write(
+    out,
+    root,
+    model,
+    files,
+    archive,
+    notes,
+    reports,
+    pending,
+    workspace=None,
+    stamp=None,
+):
     if len(archive) > LIMIT:
         raise ValueError("ZIP превышает 8 МиБ. Сканируйте отдельные приложения")
     with tempfile.TemporaryDirectory(
@@ -433,12 +480,20 @@ def _write(out, root, model, files, archive, notes, reports, pending, workspace=
             for p in staging.rglob("*")
             if p.is_file()
         }
+        old = load(out / ".docviewer-scan")
+        mirror = root / "DocViewer.html"
+        publish_copy = out == root / OUTPUT and mirror_available(mirror, old)
         (staging / ".docviewer-scan").write_text(
             dump(
                 {
                     "schema_version": VERSION,
                     "root": digest(str(root)),
                     "files": paths,
+                    "html_build": html_build(),
+                    "source_stamp": stamp
+                    if stamp is not None
+                    else old.get("source_stamp"),
+                    "project_html": paths["DocViewer.html"] if publish_copy else None,
                     "workspace": workspace,
                 }
             ),
@@ -451,10 +506,55 @@ def _write(out, root, model, files, archive, notes, reports, pending, workspace=
             out.rename(previous)
         try:
             staging.rename(out)
-            yield
+            with project_copy(mirror, out, old, Path(temp), publish_copy):
+                yield
         except BaseException:
             if not staging.exists() and out.exists():
                 out.rename(staging)
             if previous.exists():
                 previous.rename(out)
             raise
+
+
+def mirror_available(path, marker):
+    """Only replace our last published copy. Do not follow links or adopt other files."""
+    if path.is_symlink():
+        return False
+    if not path.exists():
+        return True
+    expected = marker.get("project_html")
+    return bool(
+        expected and path.is_file() and digest(path.read_bytes().hex()) == expected
+    )
+
+
+@contextmanager
+def project_copy(path, out, marker, temp, enabled):
+    if not enabled:
+        yield
+        return
+    page = temp / "new.html"
+    page.write_bytes((out / "DocViewer.html").read_bytes())
+    if not mirror_available(path, marker):
+        raise ValueError(f"{path} — HTML изменён во время сохранения")
+    backup = temp / "old.html"
+    if path.exists():
+        backup.write_bytes(path.read_bytes())
+        page.replace(path)
+    else:
+        # An unrelated file created concurrently must not be overwritten.
+        dest = path.open("xb")
+        try:
+            with dest:
+                dest.write(page.read_bytes())
+        except OSError:
+            path.unlink(missing_ok=True)
+            raise
+    try:
+        yield
+    except BaseException:
+        if backup.exists():
+            backup.replace(path)
+        else:
+            path.unlink(missing_ok=True)
+        raise

@@ -55,13 +55,91 @@ export async function checkGenerationServer() {
   }
 }
 
+type Page = {
+  state: "ready" | "missing" | "stale" | "blocked" | "reload";
+  path: string;
+  message: string;
+  revision: number;
+};
+function usePage(
+  project: string,
+  revision: number,
+  attempt: number,
+  scanning: boolean,
+) {
+  const [result, set] = useState<{ key: string; page: Page }>();
+  const key = project + "/" + revision;
+  useEffect(() => {
+    if (!project || scanning) return;
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 30000);
+    let live = true;
+    async function load() {
+      try {
+        const r = await fetch(
+          "/api/projects/" + encodeURIComponent(project) + "/html",
+          { signal: controller.signal, cache: "no-store" },
+        );
+        const data = await r.json();
+        if (!r.ok || !data.state)
+          throw Error(data.detail || "Не удалось проверить HTML");
+        if (live)
+          set({
+            key,
+            page:
+              data.revision === revision
+                ? data
+                : {
+                    ...data,
+                    state: "reload",
+                    message:
+                      "Карта обновлена в другом окне. Обновите страницу.",
+                  },
+          });
+      } catch (e) {
+        if (live)
+          set({
+            key,
+            page: {
+              revision,
+              path: "",
+              state: "blocked",
+              message: controller.signal.aborted
+                ? "Проверка HTML заняла слишком много времени."
+                : String(e),
+            },
+          });
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    }
+    load();
+    return () => {
+      live = false;
+      controller.abort();
+      window.clearTimeout(timeout);
+    };
+  }, [project, revision, key, attempt, scanning]);
+  return project && result?.key === key ? result.page : undefined;
+}
+
 export default function UpdateStatus({
+  project,
+  revision,
+  busy,
+  dirty,
+  rebuild,
   scan,
   updated,
   tasks,
   failure,
   waiting,
 }: {
+  project: string;
+  revision: number;
+  busy: boolean;
+  dirty: boolean;
+  rebuild: () => void;
   failure: string;
   waiting: boolean;
   scan?: Scan;
@@ -115,21 +193,43 @@ export default function UpdateStatus({
       document.removeEventListener("keydown", escape);
     };
   }, [attempt]);
-  const failed = problem || failure || tasks.some((j) => j.state === "failed");
+  const page = usePage(project, revision, attempt, !!scan);
+  const attention = !!project && (dirty || !page || page.state !== "ready");
+  const failed =
+    problem ||
+    failure ||
+    page?.state === "blocked" ||
+    tasks.some((j) => j.state === "failed");
   const paused = tasks.some((j) => j.state === "paused");
   const syncing =
     pending ||
     waiting ||
     scan ||
     tasks.some((j) => ["running", "queued", "pausing"].includes(j.state));
-  const state = failed ? "failed" : syncing || paused ? "syncing" : "ready";
+  const state = failed
+    ? "failed"
+    : syncing || paused || attention
+      ? "syncing"
+      : "ready";
   const label = failed
     ? "Ошибка"
     : syncing
       ? "Синхронизация"
       : paused
         ? "На паузе"
-        : "Всё готово";
+        : !project
+          ? "Всё готово"
+          : dirty
+            ? "Есть правки"
+            : !page
+              ? "Проверяю HTML"
+              : page.state === "ready"
+                ? "HTML актуален"
+                : page.state === "missing"
+                  ? "HTML отсутствует"
+                  : page.state === "reload"
+                    ? "Обновите страницу"
+                    : "HTML устарел";
   return (
     <details className="update-status" ref={ref}>
       <summary
@@ -147,6 +247,28 @@ export default function UpdateStatus({
             (info ? "Сервер и интерфейс совместимы." : "Проверяю сервер…")}
         </p>
         {failure && <p className="error">{failure}</p>}
+        {project && (
+          <section className="html-info">
+            <strong>Автономный HTML</strong>
+            <p role="status">
+              {scan
+                ? "Обновляю карту…"
+                : dirty
+                  ? "Есть несохранённые правки. Сохраните их, чтобы обновить HTML."
+                  : page?.message || "Проверяю файл…"}
+            </p>
+            {page?.path && <code>{page.path}</code>}
+            {page && ["stale", "missing"].includes(page.state) && !dirty && (
+              <button
+                className="primary"
+                disabled={busy || !!problem}
+                onClick={rebuild}
+              >
+                Перечитать и обновить HTML
+              </button>
+            )}
+          </section>
+        )}
         <div>
           Интерфейс <code>{__DOCVIEWER_BUILD__}</code>
         </div>

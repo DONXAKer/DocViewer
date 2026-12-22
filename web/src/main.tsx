@@ -246,17 +246,23 @@ function App() {
       }
       timer = window.setTimeout(poll, 150);
       try {
-        const data = await api(path + "?progress_id=" + token, {
-          method: create && editing ? "PUT" : "POST",
-          headers: { "Content-Type": "application/json" },
-          body: create
-            ? JSON.stringify({
-                name: name.trim(),
-                folder: folder.trim(),
-                db_schema: dbSchema.trim() || null,
-              })
-            : undefined,
-        });
+        const data = await api(
+          path +
+            "?progress_id=" +
+            token +
+            (create ? "" : "&revision=" + model.revision),
+          {
+            method: create && editing ? "PUT" : "POST",
+            headers: { "Content-Type": "application/json" },
+            body: create
+              ? JSON.stringify({
+                  name: name.trim(),
+                  folder: folder.trim(),
+                  db_schema: dbSchema.trim() || null,
+                })
+              : undefined,
+          },
+        );
         setProjects(await api("projects"));
         await switchProject(data.id, data);
         modal("");
@@ -309,7 +315,11 @@ function App() {
   const [history, setHistory] = useState<Version[]>([]);
   const [target, setTarget] = useState("");
   const [busy, setBusy] = useState(false);
-  const [editorStatus, setEditorStatus] = useState({
+  const [editorStatus, setEditorStatus] = useState<{
+    failure: string;
+    waiting: boolean;
+    dirty?: boolean;
+  }>({
     failure: "",
     waiting: false,
   });
@@ -670,6 +680,11 @@ function App() {
         </span>
         {!offline && (
           <UpdateStatus
+            project={project}
+            revision={model.revision}
+            dirty={!!editorStatus.dirty}
+            busy={busy}
+            rebuild={() => scanProject(false)}
             failure={error || editorStatus.failure || jobs.problem}
             waiting={jobs.waiting || editorStatus.waiting}
             scan={progress}

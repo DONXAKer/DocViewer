@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import type { Item, Column } from "./model";
 
 const origin = { migration: "Миграция", orm: "ORM", diagram: "PlantUML" };
@@ -6,7 +6,7 @@ const origin = { migration: "Миграция", orm: "ORM", diagram: "PlantUML" 
 type Diff = NonNullable<Item["differences"]>[number];
 type Editor = {
   busy: boolean;
-  onStatus: (s: { waiting: boolean; failure: string }) => void;
+  onStatus: (s: { waiting: boolean; failure: string; dirty?: boolean }) => void;
   request: (
     field: string,
     changes?: object,
@@ -22,7 +22,9 @@ function Decision({
   editor,
   action,
   pending,
+  mark,
 }: {
+  mark: (name: string, dirty: boolean) => void;
   diff: Diff;
   sources: NonNullable<Item["definitions"]>;
   editor?: Editor;
@@ -36,6 +38,16 @@ function Decision({
   const [note, setNote] = useState(saved?.note || "");
   const [ai, suggest] = useState<{ choice: number; reason: string }>();
   const [mode, select] = useState(column ? "custom" : "");
+  const original = diff.stale ? null : saved?.column || null;
+  const dirty =
+    note !== (saved?.note || "") ||
+    JSON.stringify(column && properties(column)) !==
+      JSON.stringify(original && properties(original));
+  useEffect(() => {
+    if (!dirty) return;
+    mark(diff.name, true);
+    return () => mark(diff.name, false);
+  }, [mark, diff.name, dirty]);
   const value = column || properties(diff.values[0]);
   const busy = !!pending || editor?.busy;
   const choose = (id: string) => {
@@ -230,10 +242,20 @@ export default function TableFields({
 }) {
   const [pending, wait] = useState("");
   const [error, fail] = useState({ field: "", message: "" });
+  const [modified, setModified] = useState<string[]>([]);
+  const mark = useCallback((name: string, dirty: boolean) => {
+    setModified((old) =>
+      dirty ? [...old, name] : old.filter((k) => k !== name),
+    );
+  }, []);
   const status = editor?.onStatus;
   useEffect(() => {
-    status?.({ waiting: !!pending, failure: error.message });
-  }, [status, pending, error]);
+    status?.({
+      waiting: !!pending,
+      failure: error.message,
+      dirty: modified.length > 0,
+    });
+  }, [status, pending, error, modified]);
   useEffect(() => () => status?.({ waiting: false, failure: "" }), [status]);
   async function action(field: string, fn: () => Promise<void>) {
     wait(field);
@@ -356,6 +378,7 @@ export default function TableFields({
               diff={diff}
               sources={sources}
               editor={editor}
+              mark={mark}
               action={action}
               pending={pending}
             />

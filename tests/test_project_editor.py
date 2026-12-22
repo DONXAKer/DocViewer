@@ -761,3 +761,131 @@ def test_accept_more_than_fifty_connections_across_reports(workspace, monkeypatc
     assert {e["target"] for e in result["edges"] if e["kind"] == "confirmed"} == set(
         targets
     )
+
+
+def test_html_status_and_project_copy(workspace, monkeypatch):
+    client, root = workspace
+    pid = create(client, root)["id"]
+    url = f"/api/projects/{pid}"
+    page = root / "DocViewer.html"
+    output = root / "docviewer-output" / "DocViewer.html"
+    nested = root / "team/backend/DocViewer.html"
+
+    def state():
+        response = client.get(url + "/html")
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["path"] == str(page)
+        return response.json()["state"]
+
+    assert state() == "ready"
+    assert nested.exists() and page.read_bytes() == output.read_bytes()
+    assert (
+        client.patch(
+            "/api/services",
+            json={
+                "project": pid,
+                "revision": 1,
+                "service": "service:backend",
+                "description": "Карточка обновлена",
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        "Карточка обновлена" in page.read_text()
+        and "Карточка обновлена" in nested.read_text()
+    )
+    assert state() == "ready"
+    (root / "team/backend/fresh.py").write_text("print(1)")
+    assert state() == "stale"
+    assert client.post(url + "/rescan?revision=1").status_code == 409
+    assert client.post(url + "/rescan?revision=2").status_code == 200
+    assert state() == "ready"
+    yaml_file = root / "team/backend/docviewer-output/services/backend/service.yaml"
+    data = yaml.safe_load(yaml_file.read_text())
+    yaml_file.write_text(yaml.safe_dump({**data, "description": "Из файла"}))
+    assert state() == "stale"
+    assert client.post(url + "/rescan").status_code == 200
+    assert "Из файла" in page.read_text()
+    assert state() == "ready"
+    for path in (page, output):
+        path.unlink()
+        assert state() == "missing"
+        assert client.post(url + "/rescan").status_code == 200
+        assert state() == "ready"
+    monkeypatch.setattr("scanner.html_status.html_build", lambda: "new")
+    assert state() == "stale"
+
+
+def test_html_preserves_existing_files_and_rolls_back(workspace, monkeypatch):
+    client, root = workspace
+    page = root / "DocViewer.html"
+    page.write_text("Мой документ")
+    pid = create(client, root)["id"]
+    url = f"/api/projects/{pid}"
+    assert client.get(url + "/html").json()["state"] == "blocked"
+    assert page.read_text() == "Мой документ"
+    page.unlink()
+    assert client.post(url + "/rescan").status_code == 200
+    backup = [
+        page,
+        root / "team/backend/DocViewer.html",
+        root / "docviewer-output/DocViewer.html",
+    ]
+    original = [p.read_bytes() for p in backup]
+    (root / "team/backend/db.sql").write_text("CREATE TABLE new_data(id INT);")
+
+    def fail(*args):
+        raise ValueError("storage unavailable")
+
+    with monkeypatch.context() as m:
+        m.setattr(projects, "store_project", fail)
+        assert client.post(url + "/rescan").status_code == 422
+    assert [p.read_bytes() for p in backup] == original
+    assert client.get(url + "/html").json()["state"] == "stale"
+    page.write_text("Изменено вручную")
+    assert client.post(url + "/rescan").status_code == 200
+    assert page.read_text() == "Изменено вручную"
+    assert client.get(url + "/html").json()["state"] == "blocked"
+    page.unlink()
+    page.symlink_to(root / "team/backend/db.sql")
+    assert client.get(url + "/html").json()["state"] == "blocked"
+    assert client.post(url + "/rescan").status_code == 200
+    assert page.is_symlink() and "CREATE TABLE" in page.read_text()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "services/backend/README.md",
+        "services/backend/database.puml",
+        "service-notes.json",
+        "viewer-import.zip",
+        "services/backend/service.yaml",
+        "unexpected.md",
+    ],
+)
+def test_html_status_matches_protected_output_checks(workspace, nested, filename):
+    client, root = workspace
+    pid = create(client, root)["id"]
+    url = f"/api/projects/{pid}"
+    folder = root / "team/backend" if nested else root
+    path = folder / "docviewer-output" / filename
+    if filename.endswith("service.yaml"):
+        spec = yaml.safe_load(path.read_text())
+        spec["id"] = "not-allowed"
+        path.write_text(yaml.safe_dump(spec))
+    elif filename == "viewer-import.zip":
+        path.unlink()
+    else:
+        if filename != "unexpected.md":
+            assert path.is_file()
+        path.write_text("manual edit")
+    (root / "team/backend/new.py").write_text("print(1)")
+    result = client.get(url + "/html")
+    assert result.status_code == 200
+    assert result.json()["state"] == "blocked"
+    assert filename in result.json()["message"]
+    assert client.post(url + "/rescan").status_code == 422

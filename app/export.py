@@ -3,6 +3,7 @@ import io
 import json
 import re
 import zipfile
+from hashlib import sha256
 from pathlib import Path
 
 from .analysis_data import report_text
@@ -36,6 +37,13 @@ def scope(model, root):
             w for w in model["warnings"] if w.removeprefix("Нет описания ") in keep
         ],
     }
+
+
+def html_build():
+    assets = sha256()
+    for filename in ("index.html", "app.js", "index.css"):
+        assets.update((DIST / filename).read_bytes())
+    return assets.hexdigest()
 
 
 def offline(model):

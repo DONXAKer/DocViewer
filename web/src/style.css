@@ -1236,3 +1236,17 @@ article .scan-progress {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+.status-panel .html-info {
+  display: block;
+  padding: 12px 0;
+  margin: 10px 0;
+  border-block: 1px solid var(--line);
+}
+.html-info p {
+  margin: 4px 0;
+}
+.html-info code {
+  display: block;
+  color: #485e78;
+  font-size: 12px;
+}

@@ -8,12 +8,13 @@ from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from scanner.discovery import IGNORE
+from scanner.html_status import check_page
 from scanner.session import scan_project
 
 from .format import LEGACY_VERSION, OUTPUT, versioned
@@ -152,6 +153,26 @@ def read(pid: str):
     return {**versioned(row["model"]), "revision": row["revision"]}
 
 
+@router.get("/{pid}/html")
+def html_status(pid: str, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    row = get_row(pid)
+    root, _ = folder_path(row["folder"])
+    try:
+        state, message = check_page(root, scanner_home(), row["model"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise HTTPException(
+            422,
+            "Не удалось проверить файлы проекта. Проверьте доступ и папку docviewer-output.",
+        ) from exc
+    return {
+        "state": state,
+        "message": message,
+        "revision": row["revision"],
+        "path": str(root / "DocViewer.html"),
+    }
+
+
 def scan(body, pid, revision, progress_id=None):
     root, _ = folder_path(body.folder.strip())
     name = body.name.strip()
@@ -221,8 +242,10 @@ def create(body: Project, progress_id: uuid.UUID | None = None):
 
 
 @router.post("/{pid}/rescan")
-def rescan(pid: str, progress_id: uuid.UUID | None = None):
+def rescan(pid: str, progress_id: uuid.UUID | None = None, revision: int | None = None):
     old = get_row(pid)
+    if revision is not None and revision != old["revision"]:
+        raise HTTPException(409, "Проект обновлён в другом окне. Обновите страницу.")
     return scan(Project.model_validate(dict(old)), pid, old["revision"], progress_id)
 
 

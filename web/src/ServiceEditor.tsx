@@ -6,7 +6,11 @@ import type { Item } from "./model";
 
 export type Editor = {
   services: Item[];
-  onStatus: (value: { waiting: boolean; failure: string }) => void;
+  onStatus: (value: {
+    waiting: boolean;
+    failure: string;
+    dirty?: boolean;
+  }) => void;
   merge: () => void;
   study?: () => void;
   generate: () => Promise<string>;
@@ -33,10 +37,6 @@ export default function ServiceEditor({
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const { onStatus } = editor;
-  useEffect(() => {
-    onStatus({ waiting: !!busy, failure: error });
-    return () => onStatus({ waiting: false, failure: "" });
-  }, [onStatus, busy, error]);
   const domains = [
     ...new Set(
       editor.services.map((s) => s.domain).filter((d): d is string => !!d),
@@ -46,6 +46,14 @@ export default function ServiceEditor({
   const changeGroup =
     grouping && (next !== (item.domain || "") || others.length > 0);
   const changed = text.trim() !== (item.description || "").trim();
+  useEffect(() => {
+    onStatus({
+      waiting: !!busy,
+      failure: error,
+      dirty: changed || changeGroup,
+    });
+    return () => onStatus({ waiting: false, failure: "" });
+  }, [onStatus, busy, error, changed, changeGroup]);
   async function submit(generate: boolean) {
     setBusy(generate ? "generate" : "save");
     setError("");
