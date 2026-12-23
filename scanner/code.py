@@ -6,6 +6,16 @@ import re
 from functools import lru_cache
 
 from .common import SECRET, address, fact
+from .enterprise import (
+    DESCRIPTORS,
+    VIEWS,
+    class_scopes,
+    declaration_mask,
+    declaration_span,
+    descriptor_facts,
+    java_facts,
+    view_facts,
+)
 from .relations import annotated_links, python_link
 from .schedules import python_schedules, schedules
 from .schema import field, sqlglot
@@ -76,6 +86,9 @@ def expression(arg):
 def sql_access(query, source):
     if not re.match(r"(?is)^\s*(select|insert|delete|update|with)\b", query):
         return []
+    # An UPDATE sentence in a log has no assignment clause.
+    if re.match(r"(?i)^\s*update\b", query) and not re.search(r"(?i)\bset\b", query):
+        return []
     if sqlglot:
         try:
             from sqlglot import exp
@@ -112,6 +125,7 @@ def sql_access(query, source):
             r'(?i)\b(delete\s+from|insert\s+into|update|from|join)\s+["`]?([\w.]+)',
             query,
         )
+        if not m[2].endswith(".")
     ]
 
 
@@ -515,6 +529,79 @@ def java_url(text, match):
     return "".join(parts).split("?")[0]
 
 
+def route_facts(text, ext, src):
+    feign = re.search(r"@FeignClient\s*\(([^)]*)\)", text)
+    if ext in {".java", ".kt"}:
+        # Spring path constraints concatenated from a constant do not alter the route shape.
+        text = re.sub(r'\{(\w+):"\s*\+\s*[\w.]+\s*\+\s*"\}', r"{\1}", text)
+    base = re.search(
+        r"@(?:RequestMapping|Controller)\(\s*(?:(?:value|path)\s*=\s*)?" + QUOTED, text
+    )
+
+    masked = ""
+    class_deprecated = False
+    if ext in {".java", ".kt"} and "@Deprecated" in text:
+        masked = declaration_mask(text)
+        cls = re.search(r"\b(?:class|interface|record)\s+\w+", masked)
+        class_deprecated = cls and re.search(r"@Deprecated\b", masked[: cls.start()])
+
+    def mark(value, pos):
+        if class_deprecated or (
+            masked
+            and re.search(r"@Deprecated\b", masked[declaration_span(masked, pos)])
+        ):
+            return value + " (deprecated)"
+        return value
+
+    if base and not feign:
+        for declaration in re.finditer(
+            r"@(Get|Post|Put|Delete|Patch)Mapping\b(?:\s*\(\s*\)|(?!\s*\())", text
+        ):
+            yield fact(
+                "endpoint",
+                src(declaration.start()),
+                value=mark(
+                    declaration[1].upper() + " /" + base[1].strip("/"),
+                    declaration.start(),
+                ),
+            )
+    routes = list(
+        re.finditer(
+            r"(?i)(?:@|\bapp\.|\brouter\.)(get|post|put|delete|patch)(?:Mapping)?\s*\(\s*(?:(?:value|path)\s*=\s*)?"
+            + QUOTED,
+            text,
+        )
+    )
+    if feign:
+        m = re.search(r"url\s*=\s*" + QUOTED, feign[1]) or re.search(QUOTED, feign[1])
+        if m:
+            for r in routes or [None]:
+                yield fact(
+                    "call",
+                    src(feign.start()),
+                    target=m[1],
+                    method=r[1].upper() if r else "HTTP",
+                    endpoint=r[2] if r else "",
+                )
+    else:
+        for m in routes:
+            yield fact(
+                "endpoint",
+                src(m.start()),
+                value=mark(
+                    m[1].upper()
+                    + " "
+                    + (
+                        "/"
+                        + (base[1] if base else "").strip("/")
+                        + "/"
+                        + m[2].lstrip("/")
+                    ).replace("//", "/"),
+                    m.start(),
+                ),
+            )
+
+
 def other_facts(text, path):
     ext = path.suffix
     text = mask(text, ext)
@@ -600,51 +687,21 @@ def other_facts(text, path):
                     src(registrations[0].start()),
                     value=method.upper() + " " + registrations[0][1],
                 )
-    feign = re.search(r"@FeignClient\s*\(([^)]*)\)", text)
-    if ext in {".java", ".kt"}:
-        # Spring path constraints concatenated from a constant do not alter the route shape.
-        text = re.sub(r'\{(\w+):"\s*\+\s*[\w.]+\s*\+\s*"\}', r"{\1}", text)
-    base = re.search(
-        r"@(?:RequestMapping|Controller)\(\s*(?:(?:value|path)\s*=\s*)?" + QUOTED, text
-    )
-    if base and not feign:
-        for declaration in re.finditer(
-            r"@(Get|Post|Put|Delete|Patch)Mapping\s*\(\s*\)", text
-        ):
-            yield fact(
-                "endpoint",
-                src(declaration.start()),
-                value=declaration[1].upper() + " /" + base[1].strip("/"),
-            )
-    routes = list(
-        re.finditer(
-            r"(?i)(?:@|\bapp\.|\brouter\.)(get|post|put|delete|patch)(?:Mapping)?\s*\(\s*(?:(?:value|path)\s*=\s*)?"
-            + QUOTED,
-            text,
-        )
-    )
-    if feign:
-        m = re.search(r"url\s*=\s*" + QUOTED, feign[1]) or re.search(QUOTED, feign[1])
-        if m:
-            for r in routes or [None]:
-                yield fact(
-                    "call",
-                    src(feign.start()),
-                    target=m[1],
-                    method=r[1].upper() if r else "HTTP",
-                    endpoint=r[2] if r else "",
+    if ext in {".java", ".kt"} and "@" in text:
+        package = re.search(r"\bpackage\s+([\w.]+)\s*;", text)
+        ejb_import = bool(re.search(r"\bimport\s+(?:javax|jakarta)\.ejb\.", text))
+        for offset, scope in class_scopes(text):
+
+            def scoped_src(pos, offset=offset):
+                return src(offset + pos)
+
+            if ext == ".java":
+                yield from java_facts(
+                    scope, scoped_src, package[1] if package else "", ejb_import
                 )
+            yield from route_facts(scope, ext, scoped_src)
     else:
-        for m in routes:
-            yield fact(
-                "endpoint",
-                src(m.start()),
-                value=m[1].upper()
-                + " "
-                + (
-                    "/" + (base[1] if base else "").strip("/") + "/" + m[2].lstrip("/")
-                ).replace("//", "/"),
-            )
+        yield from route_facts(text, ext, src)
     for m in re.finditer(
         r"(?i)(?:\b(?:(?:axios|restTemplate|httpService|httpClient|webClient)\.(get|post|put|delete|patch)(?:ForObject|ForEntity)?|fetch|WebClient\.create|baseUrl)\s*\(\s*|\baxios\.create\(\s*\{\s*baseURL:\s*)([^,;\n)]+)",
         text,
@@ -796,13 +853,16 @@ def other_facts(text, path):
 
 
 def extract(path, text):
-    if path.suffix not in LANGS.keys() | {".proto", ".py", ".prisma"}:
+    if path.name in DESCRIPTORS:
+        facts = descriptor_facts(path, text)
+    elif path.suffix in VIEWS:
+        facts = view_facts(path, text)
+    elif path.suffix == ".py":
+        facts = python_facts(text, path)
+    elif path.suffix in LANGS.keys() | {".proto", ".prisma"}:
+        facts = other_facts(text, path)
+    else:
         return []
-    facts = (
-        python_facts(text, path)
-        if path.suffix == ".py"
-        else list(other_facts(text, path))
-    )
     output = []
     for f in facts:
         # Never retain raw URI userinfo, query strings, headers or literal cache values.

@@ -10,6 +10,7 @@ import yaml
 from app.format import OUTPUT
 
 from .common import SECRET, clean, digest, slug
+from .enterprise import VIEWS, enterprise_stack, persistence_urls, xml_root
 
 IGNORE = {
     ".git",
@@ -55,7 +56,7 @@ MARKERS = {
     "composer.json",
     "Gemfile",
 }
-SUFFIX = {
+SUFFIX = VIEWS | {
     ".java",
     ".kt",
     ".js",
@@ -176,7 +177,9 @@ def flatten(obj, prefix=""):
 def configs(path, text, profile):
     if path.name.startswith("application-") and path.stem != "application-" + profile:
         return
-    if path.suffix in (".yml", ".yaml"):
+    if path.name == "persistence.xml":
+        yield {}, dict(persistence_urls(path, text))
+    elif path.suffix in (".yml", ".yaml"):
         if re.search(r"(?:^|\s)\*[a-zA-Z_]", text):
             raise ValueError()
         for data in yaml.safe_load_all(text):
@@ -260,7 +263,45 @@ def scan_config(sources, profile, warnings, progress=None):
 
 
 def discover(sources, compose, root, warnings):
-    markers = {p.parent for p in sources if p.name in MARKERS or p.suffix == ".csproj"}
+    docker_apps = {
+        parent
+        for p in sources
+        if p.suffix
+        in VIEWS
+        | {
+            ".java",
+            ".kt",
+            ".py",
+            ".ts",
+            ".tsx",
+            ".js",
+            ".jsx",
+            ".mjs",
+            ".cjs",
+            ".go",
+            ".cs",
+            ".rs",
+            ".php",
+            ".rb",
+            ".sql",
+            ".prisma",
+        }
+        for parent in p.parents
+    }
+    # Image-only deployments can still identify a service by name or port.
+    docker_apps.update(
+        p.parent
+        for p, t in sources.items()
+        if p.stem in COMPOSE
+        or (p.stem == "application" and re.search(r"(?m)^\s*server\.port\s*[:=]", t))
+    )
+    markers = {
+        p.parent
+        for p in sources
+        if p.name in MARKERS - {"Dockerfile"}
+        or p.suffix == ".csproj"
+        or (p.name == "Dockerfile" and p.parent in docker_apps)
+    }
     explicit = {d for d in compose if any(p.is_relative_to(d) for p in sources)}
     candidates = markers | explicit
     runnable = set(explicit)
@@ -282,7 +323,20 @@ def discover(sources, compose, root, warnings):
             )
         runnable.add(parent)
     for p, t in sources.items():
-        if p.name == "Dockerfile" and p.parent in markers:
+        if p.name == "pom.xml" and re.search(
+            r"<packaging>\s*(?:war|ejb)\s*</packaging>", t
+        ):
+            runnable.add(p.parent)
+        if p.name in {"web.xml", "faces-config.xml"} and p.parent.name == "WEB-INF":
+            owner = next((d for d in p.parents if d in candidates), None)
+            if owner is None:
+                owner = (
+                    Path(*p.parts[: p.parts.index("src")])
+                    if "src" in p.parts
+                    else p.parent.parent
+                )
+            runnable.add(owner)
+        if p.name == "Dockerfile" and p.parent in docker_apps:
             runnable.add(p.parent)
         if p.name == "package.json" and re.search(r'"(?:start|dev)"\s*:', t):
             runnable.add(p.parent)
@@ -361,7 +415,9 @@ def discover(sources, compose, root, warnings):
         )
         if repo is not None and not any(d.is_relative_to(repo) for d in runnable):
             runnable.add(repo)
-    if not runnable and any(p.suffix in (".sql", ".puml", ".prisma") for p in sources):
+    if not runnable and any(
+        p.suffix in VIEWS | {".sql", ".puml", ".prisma"} for p in sources
+    ):
         runnable.add(Path("."))
     if not runnable and any(
         p.suffix
@@ -390,16 +446,20 @@ def identity(path, files, cfg, deployment, root):
             name = meta.get("project", {}).get("name") or meta.get("tool", {}).get(
                 "poetry", {}
             ).get("name")
-        if not name and path / "pom.xml" in files:
-            pom = re.sub(
-                r"<parent>.*?</parent>", "", files[path / "pom.xml"], flags=re.DOTALL
-            )
-            m = re.search(r"<artifactId>([^<]+)", pom)
-            if m:
-                name = m[1]
     except (ValueError, AttributeError):
         pass
-    if not name or "$" in str(name) or SECRET.search(str(name)):
+
+    def unresolved(value):
+        return not value or re.search(r"[$@]", str(value)) or SECRET.search(str(value))
+
+    if unresolved(name) and path / "pom.xml" in files:
+        try:
+            name = (
+                xml_root(files[path / "pom.xml"]).findtext("{*}artifactId", "").strip()
+            )
+        except ValueError:
+            pass
+    if unresolved(name):
         name = path.name or root.name
     languages = {
         ".py": "Python",
@@ -422,30 +482,33 @@ def identity(path, files, cfg, deployment, root):
         "Django": "django",
         "Flask": "flask",
         "NestJS": "@nestjs",
-        "Express": r"\bexpress\b",
         "Prisma": "prisma",
         "SQLAlchemy": "sqlalchemy",
         "TypeORM": "typeorm",
         "Sequelize": "sequelize",
     }
-    tech = {
-        "language": ", ".join(langs),
-        "framework": ", ".join(
-            k
-            for k, v in frameworks.items()
-            if any(
-                re.search(v, t, re.IGNORECASE)
-                for p, t in files.items()
-                if p.name in MARKERS
-                or (
-                    p.suffix in languages
-                    and re.search(
-                        r"(?m)^(?:from|import|const|require) .*(?:" + v + ")",
-                        t,
-                        re.IGNORECASE,
-                    )
-                )
+    stack = [
+        k
+        for k, v in frameworks.items()
+        if any(
+            re.search(v, t, re.IGNORECASE)
+            if p.name in MARKERS
+            else p.suffix in languages
+            and re.search(
+                r"(?m)^(?:from|import|const|require) .*(?:" + v + ")", t, re.IGNORECASE
             )
-        ),
-    }
+            for p, t in files.items()
+        )
+    ]
+    if any(
+        (p.name == "package.json" and re.search(r'"express"\s*:', t))
+        or (
+            p.suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
+            and re.search(r"""(?:require\s*\(\s*|from\s+)['"]express['"]""", t)
+        )
+        for p, t in files.items()
+    ):
+        stack.append("Express")
+    stack.extend(enterprise_stack(files))
+    tech = {"language": ", ".join(langs), "framework": ", ".join(stack)}
     return slug(name), clean(name), {k: v for k, v in tech.items() if v}

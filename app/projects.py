@@ -180,7 +180,7 @@ def scan(body, pid, revision, progress_id=None):
         raise HTTPException(422, "Укажите имя и папку")
     home = scanner_home()
     args = SimpleNamespace(
-        profile="default",
+        profile=os.environ.get("DOCVIEWER_PROFILE") or "default",
         db_schema=body.db_schema,
         incremental=True,
         review=False,

@@ -36,10 +36,63 @@ def clean(s):
     )
 
 
+def sqlserver_database(options):
+    """Read only databaseName. A braced JDBC value may contain ; and escaped }}."""
+    pos = 0
+    database = ""
+    while pos < len(options):
+        if options[pos] in "; \t\r\n":
+            pos += 1
+            continue
+        key = re.compile(r"([^;={}]+)=").match(options, pos)
+        if not key:
+            raise ValueError("Invalid JDBC property")
+        pos = key.end()
+        while pos < len(options) and options[pos].isspace():
+            pos += 1
+        if options.startswith("{", pos):
+            start = pos + 1
+            pos = start
+            while True:
+                pos = options.find("}", pos)
+                if pos < 0:
+                    raise ValueError("Unclosed JDBC property")
+                if not options.startswith("}}", pos):
+                    break
+                pos += 2
+            value = options[start:pos]
+            pos += 1
+            while pos < len(options) and options[pos].isspace():
+                pos += 1
+            if pos < len(options) and options[pos] != ";":
+                raise ValueError("Invalid JDBC property delimiter")
+        else:
+            end = options.find(";", pos)
+            end = len(options) if end < 0 else end
+            value = options[pos:end].strip()
+            pos = end
+        if key[1].strip().lower() == "databasename" and re.fullmatch(r"[\w.-]+", value):
+            database = value
+    return database
+
+
 def address(value):
     """Discard credentials, query and fragment before persisting a connection."""
     try:
-        url = urlsplit(value.removeprefix("jdbc:"))
+        value = value.strip().removeprefix("jdbc:")
+        if re.match(r"(?i)^sqlserver://", value) and ";" in value:
+            server, _, options = value.partition(";")
+            value = server + "/" + sqlserver_database(options)
+        url = urlsplit(value)
+        if url.scheme in ("oracle", "oracleoci") and not url.hostname:
+            # Thin drivers allow credentials before @ and either /service or :SID.
+            match = re.fullmatch(
+                r"(?:/{2})?([\w.-]+(?::\d+)?)(?:[/:]([\w.-]+))?",
+                url.path.rpartition("@")[2],
+            )
+            if match and "@" in url.path:
+                return url.scheme, match[1], "/" + (match[2] or "")
+            return "", "", ""
         host = url.hostname or ""
         if url.port:
             host += ":" + str(url.port)

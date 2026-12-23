@@ -4,6 +4,7 @@ from collections import defaultdict
 from .code import LANGS, QUOTED, extract, parser
 from .common import SECRET, address, clean, digest, dump, load, save, slug, yml
 from .discovery import KAFKA_BROKERS, discover, files, identity, scan_config
+from .enterprise import DESCRIPTORS, VIEWS, resolve_servlets
 from .proxy import proxy_rewrite_target, proxy_routes, proxy_target
 from .review import Review
 from .schema import migration, schema, sqlglot
@@ -13,6 +14,9 @@ ENGINES = {
     "postgresql": "PostgreSQL",
     "mysql": "MySQL",
     "mariadb": "MariaDB",
+    "oracle": "Oracle",
+    "oracleoci": "Oracle",
+    "sqlserver": "SQL Server",
     "sqlite": "SQLite",
     "mongodb": "MongoDB",
     "mongodb+srv": "MongoDB",
@@ -149,11 +153,15 @@ def analyze(root, out, home, state, args, warnings):
             )
             if migration(p, t):
                 continue
-            if p.suffix not in LANGS.keys() | {".py", ".proto", ".prisma"}:
+            if p.name not in DESCRIPTORS and p.suffix not in LANGS.keys() | VIEWS | {
+                ".py",
+                ".proto",
+                ".prisma",
+            }:
                 continue
             stamp = digest(
                 [
-                    "v15",
+                    "v18",
                     t,
                     bool(parser(p.suffix)) if p.suffix in LANGS else False,
                     bool(sqlglot),
@@ -171,6 +179,15 @@ def analyze(root, out, home, state, args, warnings):
                     continue
             cache[str(p)] = {"hash": stamp, "facts": rows}
             shared_facts.extend(rows)
+        shared_facts = resolve_servlets(shared_facts)
+        bases = {
+            f["value"].strip("/") for f in shared_facts if f["kind"] == "rest_base"
+        }
+        if len(bases) > 1:
+            warnings.append(
+                f"{path} — несколько @ApplicationPath, маршруты указаны без префикса"
+            )
+        base = next(iter(bases)) if len(bases) == 1 else ""
         variants = compose.get(path) or {"": ({}, None)}
         for deployment, (env, config_path) in variants.items():
             cfg = settings(group, cfgs, env)
@@ -189,6 +206,10 @@ def analyze(root, out, home, state, args, warnings):
                     aliases[slug(alias)].add(sid)
             # Schema resolution and route expansion modify facts per deployment.
             facts = [row.copy() for row in shared_facts]
+            if base:
+                for f in facts:
+                    if f.get("jaxrs"):
+                        f["value"] = f["value"].replace(" /", " /" + base + "/", 1)
             ns = args.db_schema or cfg.get(
                 "spring.jpa.properties.hibernate.default_schema",
                 cfg.get("DB_SCHEMA", "public"),
@@ -323,7 +344,15 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
             continue
         if not scheme and any(x in v for x in "@/?"):
             continue
-        if engine in ("PostgreSQL", "MySQL", "MariaDB", "SQLite", "MongoDB"):
+        if engine in (
+            "PostgreSQL",
+            "MySQL",
+            "MariaDB",
+            "SQLite",
+            "MongoDB",
+            "Oracle",
+            "SQL Server",
+        ):
             name = p.split("/")[-1]
             if SECRET.search(name):
                 continue
@@ -372,8 +401,13 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
     proxies = proxy_routes(s["group"], rewrites=rewrites)
     if s["api"]:
         spec["endpoints"] = s["api"]
+    components = defaultdict(set)
     for f in facts:
         kind = f["kind"]
+        if kind in {"view", "bean", "ejb", "servlet", "persistence"}:
+            components[kind].add(f["value"])
+            record(kind, f["value"], f["source"])
+            continue
         if kind == "schedule":
             task = {
                 "name": f["name"],
@@ -465,7 +499,10 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
                 # Infer only a unique published contract, never a partial URL.
                 contract = f["method"] + " " + f["route"]
                 matches = [
-                    uid for uid, other in services.items() if contract in other["api"]
+                    uid
+                    for uid, other in services.items()
+                    if contract in other["api"]
+                    or contract + " (deprecated)" in other["api"]
                 ]
                 if key != "relative-url":
                     # An unrelated external host can expose the same API as a local service.
@@ -487,7 +524,13 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
         elif kind in ("access", "model_access"):
             name = f["name"] if kind == "access" else models.get(f["name"].lower())
             if name:
-                accesses[db.full(name)].add(f["op"])
+                full = db.full(name)
+                if not full.rsplit(".", 1)[-1].strip():
+                    warnings.append(
+                        f["source"] + " — динамическое имя таблицы в SQL пропущено"
+                    )
+                    continue
+                accesses[full].add(f["op"])
                 record("access", name + " " + f["op"], f["source"])
             else:
                 warnings.append(f["source"] + " — не установлена таблица ORM")
@@ -696,10 +739,29 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
             )
             or ""
         )
+    modules = defaultdict(set)
+    for f in facts:
+        if f["kind"] == "endpoint":
+            path = f["source"].split(":", 1)[0].replace("\\", "/")
+            path = re.split(r"(?:^|/)src/main/(?:(?:java|kotlin)/)?", path, 1)[-1]
+            module = ".".join(path.split("/")[:-1][:3]) or "(корень)"
+            modules[module].add(f["value"])
+    module_rows = []
+    for module, routes in sorted(modules.items(), key=lambda item: -len(item[1])):
+        deprecated = sum(route.endswith(" (deprecated)") for route in routes)
+        row = f"{module} — эндпоинтов {len(routes)}"
+        module_rows.append(row + (f" · устаревших {deprecated}" if deprecated else ""))
+
     sections = {
         "Каталог приложения": [prefix],
         "Технологии": list(spec["technology"].values()),
         "API и контракты": s["api"],
+        "Модули и домены": module_rows,
+        "Представления и действия JSF": sorted(components["view"]),
+        "Управляемые бины JSF и CDI": sorted(components["bean"]),
+        "Сервлеты": sorted(components["servlet"]),
+        "EJB": sorted(components["ejb"]),
+        "Контексты JPA": sorted(components["persistence"]),
         "Задачи по расписанию": [
             " · ".join(
                 filter(
