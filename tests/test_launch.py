@@ -1,5 +1,6 @@
 import os
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -17,6 +18,7 @@ def test_local_start_migrates_and_serves_project_root(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", database)
     monkeypatch.setenv("DOCVIEWER_PORT", "9876")
     monkeypatch.setenv("DOCVIEWER_PROJECTS", str(tmp_path))
+    monkeypatch.setattr(main.projects, "listing", list)
     monkeypatch.setattr(launch, "socket", MagicMock())
     monkeypatch.setattr(launch, "Thread", MagicMock())
     server = MagicMock()
@@ -105,3 +107,63 @@ def test_status_distinguishes_files_on_disk(monkeypatch):
         assert response.json() == {"running": launch.LOADED, "installed": changed}
         assert response.headers["cache-control"] == "no-store"
         assert client.get("/app.js").headers["cache-control"] == "no-store"
+
+
+def test_desktop_folder_approval(tmp_path, monkeypatch):
+    from app import projects
+
+    root = tmp_path / "root"
+    root.mkdir()
+    other = tmp_path / "Другой проект"
+    other.mkdir()
+    monkeypatch.setenv("DOCVIEWER_PROJECTS", str(root))
+    monkeypatch.setattr(projects, "desktop_folders", None)
+    picker = MagicMock(return_value=MagicMock(returncode=0, stdout=str(other) + "\n"))
+    monkeypatch.setattr(projects.subprocess, "run", picker)
+    url = "/api/projects/pick-folder"
+    origin = "http://127.0.0.1:8765"
+    headers = {"origin": origin, "x-docviewer-picker": "1"}
+    with TestClient(main.app, base_url=origin, client=("127.0.0.1", 5000)) as client:
+        assert client.post(url, headers=headers).json() == {"native": False}
+        monkeypatch.setattr(projects, "listing", list)
+        projects.enable_desktop_picker()
+        assert client.post(url).status_code == 403
+        assert (
+            client.post(
+                url, headers={**headers, "origin": "http://example.org"}
+            ).status_code
+            == 403
+        )
+        picker.assert_not_called()
+        assert client.post(url, headers=headers).json() == {
+            "native": True,
+            "path": str(other.resolve()),
+        }
+        assert projects.folder_path(str(other))[0] == other.resolve()
+        with pytest.raises(projects.HTTPException):
+            projects.folder_path(str(other.parent))
+        picker.return_value.stdout = "\n"
+        assert client.post(url, headers=headers).json() == {
+            "native": True,
+            "path": None,
+        }
+        picker.return_value.returncode = 1
+        assert client.post(url, headers=headers).json() == {"native": False}
+        monkeypatch.setattr(
+            projects, "listing", lambda: [{"folder": str(other.resolve())}]
+        )
+        projects.enable_desktop_picker()
+        assert projects.folder_path(str(other))[0] == other.resolve()
+
+
+def test_portable_opens_site_without_prompt(monkeypatch):
+    import runpy
+
+    serve = MagicMock()
+    monkeypatch.setattr(launch, "serve", serve)
+    monkeypatch.setattr(launch, "choose_folder", MagicMock(side_effect=AssertionError))
+    monkeypatch.setattr(sys, "argv", ["portable", "--start"])
+    runpy.run_path(
+        str(Path(launch.__file__).with_name("portable.py")), run_name="__main__"
+    )
+    serve.assert_called_once_with(None)

@@ -1,6 +1,8 @@
 """Local project registry. Scan results are published with the project snapshot."""
 
 import os
+import subprocess
+import sys
 import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -8,7 +10,7 @@ from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -86,6 +88,57 @@ class Project(BaseModel):
     db_schema: str | None = Field(None, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,80}$")
 
 
+# Only the loopback desktop launcher enables native dialogs. Standalone
+# servers and containers stay confined to DOCVIEWER_PROJECTS.
+desktop_folders: set[Path] | None = None
+picker_lock = Lock()
+
+
+def enable_desktop_picker():
+    global desktop_folders
+    desktop_folders = {Path(row["folder"]) for row in listing()}
+
+
+@router.post("/pick-folder")
+def pick_folder(request: Request):
+    if desktop_folders is None:
+        return {"native": False}
+    host = request.headers.get("host", "")
+    if (
+        not request.client
+        or request.client.host != "127.0.0.1"
+        or host.split(":")[0] not in {"127.0.0.1", "localhost"}
+        or request.headers.get("origin") != f"http://{host}"
+        or request.headers.get("x-docviewer-picker") != "1"
+    ):
+        raise HTTPException(403, "Выбор папки доступен только на этом компьютере")
+    if not picker_lock.acquire(blocking=False):
+        raise HTTPException(409, "Окно выбора папки уже открыто")
+    try:
+        # Tk must run on the main thread, including on macOS.
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", "-m", "scripts.launch", "--pick"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            encoding="utf-8",
+            check=False,
+        )
+        if result.returncode:
+            return {"native": False}
+        selected = result.stdout.rstrip("\r\n")
+        if not selected:
+            return {"native": True, "path": None}
+        path = Path(selected).resolve(strict=True)
+        if not path.is_dir():
+            raise HTTPException(422, "Выбранная папка недоступна")
+        desktop_folders.add(path)
+        return {"native": True, "path": str(path)}
+    except OSError as exc:
+        raise HTTPException(422, "Не удалось открыть выбранную папку") from exc
+    finally:
+        picker_lock.release()
+
+
 def folder_path(value):
     root = (
         Path(os.environ.get("DOCVIEWER_PROJECTS", Path.home() / "Code"))
@@ -93,6 +146,8 @@ def folder_path(value):
         .resolve()
     )
     path = (root / Path(value).expanduser()).resolve()
+    if desktop_folders is not None and path in desktop_folders:
+        root = path
     if not path.is_relative_to(root) or any(
         x.startswith(".") for x in path.relative_to(root).parts
     ):

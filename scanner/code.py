@@ -292,6 +292,31 @@ def python_facts(text, path):
                     op="read" if fn in ("select", "session.query") else "write",
                 )
             )
+        elif fn == "open" or fn.endswith(
+            (".read_text", ".read_bytes", ".write_text", ".write_bytes")
+        ):
+            operation = (
+                "write"
+                if fn.endswith((".write_text", ".write_bytes"))
+                else next(
+                    (
+                        "write"
+                        for arg in [*n.args[1:], *(k.value for k in n.keywords if k.arg == "mode")]
+                        if isinstance(arg, ast.Constant)
+                        and isinstance(arg.value, str)
+                        and re.search(r"[wa+]", arg.value)
+                    ),
+                    "read",
+                )
+            )
+            target = val or "${" + fn.rsplit(".", 1)[0] + "}"
+            result.append(fact("file", source, path=target, op=operation))
+        elif fn.endswith(".schedule") and "observer" in fn.lower():
+            result.append(fact("file", source, path=val, op="watch"))
+        elif fn.endswith(".websocket"):
+            result.append(fact("websocket", source, value=val, op="consume"))
+        elif fn.endswith((".command", "ArgumentParser")):
+            result.append(fact("cli", source, value=val or "main"))
         elif m := re.fullmatch(
             r"(?:requests|httpx|client|session|aiohttp|http_client)\.(get|put|post|patch|delete)",
             fn,
@@ -624,6 +649,44 @@ def other_facts(text, path):
                     direction="out",
                     value="Отправка сообщений Telegram",
                 )
+    for m in re.finditer(
+        r"\b(?:fs\.)?(readFileSync|writeFileSync|readFile|writeFile)\s*\(\s*" + QUOTED,
+        text,
+    ):
+        yield fact(
+            "file",
+            src(m.start()),
+            path=m[2],
+            op="write" if m[1].lower().startswith("write") else "read",
+        )
+    for m in re.finditer(
+        r"\bFiles\.(readString|writeString|readAllBytes|write|readAllLines|lines)\s*\(\s*(?:Path\.of|Paths\.get)\s*\(\s*" + QUOTED,
+        text,
+    ):
+        yield fact(
+            "file",
+            src(m.start()),
+            path=m[2],
+            op="write" if m[1].lower().startswith("write") else "read",
+        )
+    if re.search(r"\bWatchService\b", text):
+        for m in re.finditer(r"\.register\s*\(", text):
+            yield fact("file", src(m.start()), path="watch", op="watch")
+    if ext in LANGS:
+        for m in re.finditer(
+            r"@(?:OnMessage|WebSocket|ServerEndpoint)\b(?:\s*\(\s*" + QUOTED + r")?|\.websocket\s*\(\s*" + QUOTED,
+            text,
+        ):
+            yield fact(
+                "websocket",
+                src(m.start()),
+                value=m[1] or m[2] or "message",
+                op="consume",
+            )
+        for m in re.finditer(r"(?:socket|session)\.(?:send|sendText)\s*\(", text):
+            yield fact("websocket", src(m.start()), value="message", op="publish")
+        if re.search(r"\bpublic\s+static\s+void\s+main\s*\(|\bprocess\.argv\b", text):
+            yield fact("cli", src(0), value="main")
     if ext == ".proto":
         for m in re.finditer(r"\brpc\s+(\w+)", text):
             yield fact("endpoint", src(m.start()), value="gRPC " + m[1])
@@ -866,7 +929,7 @@ def extract(path, text):
     output = []
     for f in facts:
         # Never retain raw URI userinfo, query strings, headers or literal cache values.
-        for key in ("value", "target", "endpoint"):
+        for key in ("value", "target", "endpoint", "path"):
             if key not in f:
                 continue
             v = f[key].split("?", 1)[0].split("#", 1)[0]
@@ -878,7 +941,7 @@ def extract(path, text):
             f[key] = v[:180]
         if any(
             SECRET.search(str(f.get(k, "")))
-            for k in ("value", "target", "endpoint", "name")
+            for k in ("value", "target", "endpoint", "name", "path")
         ):
             continue
         output.append(f)

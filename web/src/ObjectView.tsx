@@ -1,4 +1,4 @@
-import { ArrowRight, Clock3, Eye, ListTree, Route } from "lucide-react";
+import { ArrowRight, Clock3, Eye, ListTree, Network, Route } from "lucide-react";
 import { Findings, StudyButton } from "./Analysis";
 import { MergeButton } from "./MergeObjects";
 import ServiceEditor, { type Editor } from "./ServiceEditor";
@@ -21,6 +21,7 @@ type Props = {
   choose: (uid: string) => void;
   hide: (uid: string) => void;
   openER: () => void;
+  openInternals?: () => void;
 };
 
 const labels = {
@@ -32,6 +33,11 @@ const labels = {
   table: "Таблица",
   external: "Внешний API",
   domain: "Домен",
+  internalDomain: "Внутренний домен",
+  module: "Модуль",
+  operation: "Операция",
+  input: "Вход",
+  output: "Выход",
 };
 function scheduleText(schedule: string) {
   return schedule
@@ -86,6 +92,7 @@ export default function ObjectView({
   choose,
   hide,
   openER,
+  openInternals,
 }: Props) {
   const index = byId(model);
   const tables = model.nodes.filter((n) => n.db === item.id);
@@ -210,6 +217,11 @@ export default function ObjectView({
           ) : (
             item.description &&
             item.description !== item.name && <p>{item.description}</p>
+          )}
+          {item.internals && openInternals && (
+            <button className="primary row" onClick={openInternals}>
+              <Network size={16} /> Внутренняя карта · {item.internals.operations.length} операций
+            </button>
           )}
           {item.analysis && (
             <details className="saved-analysis">

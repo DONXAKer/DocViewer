@@ -77,8 +77,18 @@ def zipped(files):
     return out.getvalue()
 
 
-def import_archive(files):
-    return zipped({"manifest.json": manifest(), **tag_files(files)})
+def import_archive(files, schema_version=None):
+    files = tag_files(files, schema_version)
+    version = schema_version or max(
+        (
+            int(match[1])
+            if (match := re.search(r"(?m)^schema_version\s*:\s*(\d+)\s*$", text))
+            else 1
+        )
+        for path, text in files.items()
+        if Path(path).suffix.lower() in (".yaml", ".yml")
+    )
+    return zipped({"manifest.json": manifest(version), **files})
 
 
 def safe(value):
@@ -135,6 +145,7 @@ def markdown(model):
                     "differences",
                     "endpoints",
                     "schedules",
+                    "internals",
                 )
                 and v
             ):
@@ -158,6 +169,60 @@ def markdown(model):
                 )
                 for job in n["schedules"]
             )
+        if internals := n.get("internals"):
+            lines.extend(["", "## Внутренняя карта", ""])
+            names = {
+                item["id"]: item.get("name") or item.get("endpoint") or item.get("symbol", item["id"])
+                for key in ("inputs", "operations", "outputs", "modules", "domains")
+                for item in internals.get(key, [])
+            }
+            for key, title in (
+                ("domains", "Внутренние домены"),
+                ("modules", "Модули"),
+                ("inputs", "Входы"),
+                ("operations", "Операции"),
+                ("outputs", "Выходы"),
+            ):
+                values = internals.get(key, [])
+                if not values:
+                    continue
+                lines.extend(["", "### " + title, ""])
+                for item in values:
+                    detail = [item.get("kind", ""), item.get("status", ""), item.get("layer", "")]
+                    if item.get("domain"):
+                        detail.append("домен " + names.get(item["domain"], item["domain"]))
+                    if item.get("paths"):
+                        detail.append("пути " + ", ".join(item["paths"]))
+                    if item.get("evidence"):
+                        detail.append("источники " + ", ".join(item["evidence"]))
+                    lines.append(
+                        "- **"
+                        + html.escape(names.get(item["id"], item["id"]))
+                        + "** · "
+                        + html.escape(" · ".join(filter(None, detail)))
+                    )
+                    if item.get("description"):
+                        lines.append("  - " + html.escape(item["description"]))
+            if internals.get("edges"):
+                lines.extend(["", "### Переходы", ""])
+                for edge in internals["edges"]:
+                    detail = [edge["type"], edge["status"], *edge.get("evidence", [])]
+                    if edge.get("candidates"):
+                        detail.append("кандидаты " + ", ".join(edge["candidates"]))
+                    lines.append(
+                        "- "
+                        + html.escape(names.get(edge["from"], edge["from"]))
+                        + " → "
+                        + html.escape(names.get(edge["to"], edge["to"] or "не установлена"))
+                        + " · "
+                        + html.escape(" · ".join(filter(None, detail)))
+                    )
+            if internals.get("conflicts"):
+                lines.extend(["", "### Конфликты", ""])
+                lines.extend(
+                    "- " + html.escape(conflict["target"] + " · " + conflict["reason"])
+                    for conflict in internals["conflicts"]
+                )
         lines.extend(["", "## Связи", ""])
         for e in model["edges"]:
             if uid in (e["source"], e["target"]):

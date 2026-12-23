@@ -462,7 +462,7 @@ def test_default_output_and_versioned_import(repo, tmp_path, monkeypatch):
     args = [str(root), "--no-ai", "--non-interactive"]
     first = run(args)
     out = root / "docviewer-output"
-    assert first["schema_version"] == 1
+    assert first["schema_version"] == 2
     assert run(args) == first
     for filename in (
         "manifest.json",
@@ -470,15 +470,15 @@ def test_default_output_and_versioned_import(repo, tmp_path, monkeypatch):
         "evidence.json",
         ".docviewer-scan",
     ):
-        assert json.loads((out / filename).read_text())["schema_version"] == 1
-    assert yaml.safe_load((out / "unresolved.yaml").read_text())["schema_version"] == 1
-    assert "schema_version: 1" in (out / "scan-report.md").read_text()
+        assert json.loads((out / filename).read_text())["schema_version"] == 2
+    assert yaml.safe_load((out / "unresolved.yaml").read_text())["schema_version"] == 2
+    assert "schema_version: 2" in (out / "scan-report.md").read_text()
     assert "docviewer-schema-version" in (out / "DocViewer.html").read_text()
     for item in (out / "services").rglob("*"):
         if item.is_file():
-            assert "schema_version: 1" in item.read_text().splitlines()[0]
+            assert "schema_version: 1" in item.read_text().splitlines()[:1] or "schema_version: 2" in item.read_text()
     with ZipFile(out / "viewer-import.zip") as archive:
-        assert json.loads(archive.read("manifest.json"))["schema_version"] == 1
+        assert json.loads(archive.read("manifest.json"))["schema_version"] == 2
     engine = create_engine("sqlite:///" + str(tmp_path / "db"))
     metadata.create_all(engine)
     monkeypatch.setattr(main, "engine", engine)

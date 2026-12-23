@@ -88,22 +88,35 @@ def serve(folder):
         raise ValueError(f"Папка проектов не найдена · {root}")
     os.environ["DOCVIEWER_PROJECTS"] = str(root)
     print(f"Папка проектов · {root}")
+    print("[DocViewer] Проверяю и обновляю локальную базу данных…", flush=True)
     subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True)
+    from app import projects
+
+    projects.enable_desktop_picker()
+    print(f"[DocViewer] Запускаю сервер · {url}", flush=True)
     Thread(target=open_when_ready, args=(url,), daemon=True).start()
-    uvicorn.run("app.main:app", host=HOST, port=port)
+    try:
+        uvicorn.run("app.main:app", host=HOST, port=port)
+    finally:
+        projects.desktop_folders = None
 
 
-def choose_folder():
+def choose_folder(*, interactive=True):
     try:
         from tkinter import TclError, Tk, filedialog
     except ImportError:
+        if not interactive:
+            raise
         return input("Укажите папку проекта · ").strip().strip('"')
     try:
         window = Tk()
     except TclError:
+        if not interactive:
+            raise
         return input("Укажите папку проекта · ").strip().strip('"')
     window.withdraw()
     try:
+        window.attributes("-topmost", True)
         return filedialog.askdirectory(
             parent=window, title="Выберите проект для DocViewer", mustexist=True
         )
@@ -134,6 +147,9 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--pick"]:
+        print(choose_folder(interactive=False) or "")
+        sys.exit(0)
     try:
         main()
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:

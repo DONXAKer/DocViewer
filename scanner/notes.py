@@ -10,7 +10,7 @@ from app.format import require_version
 
 from .common import load, yml
 
-EDITABLE = {"description", "domain", "owner", "repository"}
+EDITABLE = {"description", "domain", "owner", "repository", "internals", "schema_version"}
 
 
 def manual_changes(out, before, after):
@@ -45,7 +45,7 @@ def manual_changes(out, before, after):
         }
         if not keys or not keys <= EDITABLE:
             raise ValueError(
-                f"{out / name} — изменены вручную поля вне списка description, domain, owner и repository или оформление"
+                f"{out / name} — изменены вручную поля вне списка description, domain, owner, repository и internals или оформление"
             )
         edits[path.parts[0]] = {k: new.get(k, "") for k in keys}
     return edits
@@ -64,11 +64,17 @@ def read_notes(out):
         raise ValueError("Повреждены правки сервисов")
     require_version(data.get("schema_version"), path)
     for fields in data["services"].values():
-        if not isinstance(fields, dict) or any(
-            key not in EDITABLE or not isinstance(value, str)
-            for key, value in fields.items()
-        ):
+        if not isinstance(fields, dict):
             raise ValueError("Недопустимые поля сервиса")
+        for key, value in fields.items():
+            if key not in EDITABLE:
+                raise ValueError("Недопустимые поля сервиса")
+            if key == "internals" and not isinstance(value, dict):
+                raise ValueError("Недопустимая внутренняя карта")
+            if key == "schema_version" and value not in (1, 2):
+                raise ValueError("Недопустимая версия сервиса")
+            if key in {"description", "domain", "owner", "repository"} and not isinstance(value, str):
+                raise ValueError("Недопустимые поля сервиса")
     return data["services"]
 
 

@@ -24,6 +24,7 @@ from app.object_merge import write_rules
 from app.schema_choices import write_decisions
 
 from .common import digest, dump, load, yml
+from .internals import restore_internals
 from .notes import apply_notes, manual_changes, read_notes
 
 
@@ -157,8 +158,9 @@ def destinations(root, out, folders, *, editing=False, inspect_only=False):
         yield notes, children, original
 
 
-def restore_annotations(out, files):
+def restore_annotations(out, files, notes=None):
     old = load(out / "architecture.json")
+    files = restore_internals(files, old, notes)
     files = write_decisions(files, old.get("schema_decisions", []))
     return with_reports(
         write_rules(files, old.get("object_merges", [])), old.get("analyses", {})
@@ -177,7 +179,21 @@ def publish(
         destinations(root, out, folders) as (notes, children, pending),
         _publish(
             out,
-            restore_annotations(out, apply_notes(files, notes)),
+            restore_annotations(
+                out,
+                apply_notes(
+                    files,
+                    {
+                        sid: {
+                            key: value
+                            for key, value in fields.items()
+                            if key not in {"internals", "schema_version"}
+                        }
+                        for sid, fields in notes.items()
+                    },
+                ),
+                notes,
+            ),
             evidence,
             review,
             warnings,
@@ -463,7 +479,9 @@ def _write(
             dest = staging / "services" / path
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(text, encoding="utf8")
-        (staging / "manifest.json").write_text(manifest(), encoding="utf8")
+        (staging / "manifest.json").write_text(
+            manifest(model.get("schema_version", LEGACY_VERSION)), encoding="utf8"
+        )
         (staging / "viewer-import.zip").write_bytes(archive)
         extras = {
             "DocViewer.html": offline(model),

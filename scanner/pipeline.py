@@ -5,6 +5,7 @@ from .code import LANGS, QUOTED, extract, parser
 from .common import SECRET, address, clean, digest, dump, load, save, slug, yml
 from .discovery import KAFKA_BROKERS, discover, files, identity, scan_config
 from .enterprise import DESCRIPTORS, VIEWS, resolve_servlets
+from .internals import build_internals
 from .proxy import proxy_rewrite_target, proxy_routes, proxy_target
 from .review import Review
 from .schema import migration, schema, sqlglot
@@ -161,7 +162,7 @@ def analyze(root, out, home, state, args, warnings):
                 continue
             stamp = digest(
                 [
-                    "v18",
+                    "v19",
                     t,
                     bool(parser(p.suffix)) if p.suffix in LANGS else False,
                     bool(sqlglot),
@@ -530,6 +531,7 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
                         f["source"] + " — динамическое имя таблицы в SQL пропущено"
                     )
                     continue
+                f["table"] = full
                 accesses[full].add(f["op"])
                 record("access", name + " " + f["op"], f["source"])
             else:
@@ -601,6 +603,11 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
                         {"host": f["proxy"], "route": route, "configs": f["via"]},
                         f["source"],
                     )
+                f["internal_resource"] = (
+                    "external:" + link["external"]
+                    if "external" in link
+                    else "service:" + link["service"]
+                )
                 if link not in links:
                     links.append(link)
                 record(kind, link, f["source"], origin)
@@ -626,6 +633,8 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
             if not broker:
                 continue
             for f in rows:
+                f["channel"] = channel
+                f["broker"] = broker
                 msg = {"broker": broker, kind: channel}
                 if msg not in messages[f["op"]]:
                     messages[f["op"]].append(msg)
@@ -649,6 +658,9 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
                 {"id": cache, "access": sorted(ops), "key": key, "ttl": ttl}
                 for (key, ttl), ops in operations.items()
             ]
+            for f in facts:
+                if f["kind"] == "cache":
+                    f["cache_id"] = cache
     if not databases and (db.tables or accesses):
         databases[slug(sid + "-db")] = ""
         warnings.append(sid + " — условная локальная БД, подключение не определено")
@@ -739,6 +751,7 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
             )
             or ""
         )
+    build_internals(s["group"], s["path"], facts, spec, db)
     modules = defaultdict(set)
     for f in facts:
         if f["kind"] == "endpoint":

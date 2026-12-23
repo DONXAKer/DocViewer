@@ -11,19 +11,21 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from . import investigation, projects, schema_choices, service_editor
+from . import investigation, internal_editor, projects, schema_choices, service_editor
 from .analysis_data import artifacts
 from .build_info import LOADED, installed
 from .catalog import LIMIT, catalog, explore, merge, unpack
 from .export import DIST, ROOT, import_archive, markdown, offline, scope, zipped
-from .format import LEGACY_VERSION, VERSION, manifest, versioned
+from .format import LEGACY_VERSION, VERSION, manifest, tag_files, versioned
 from .importers.v1 import Service
+from .importers.v2 import Service as ServiceV2
 from .object_merge import MergeRequest
 from .storage import engine, latest, previews, versions
 
 app = FastAPI(title="DocViewer")
 app.include_router(projects.router)
 app.include_router(investigation.router)
+app.include_router(internal_editor.router)
 
 
 @app.middleware("http")
@@ -66,6 +68,12 @@ def service_schema():
     return Service.model_json_schema(by_alias=True)
 
 
+@app.get("/api/import/v2/schema")
+def service_schema_v2():
+    return ServiceV2.model_json_schema(by_alias=True)
+
+
+@app.post("/api/import/v2/preview")
 @app.post("/api/import/v1/preview")
 @app.post("/api/import/preview")
 def preview(files: list[UploadFile], target: str = Form("")):
@@ -99,7 +107,7 @@ def preview(files: list[UploadFile], target: str = Form("")):
                 )
             )
         return {
-            "schema_version": VERSION,
+            "schema_version": model["schema_version"],
             "token": token if diff else None,
             "changes": diff,
             "warnings": model["warnings"],
@@ -110,6 +118,7 @@ class Apply(BaseModel):
     token: str
 
 
+@app.post("/api/import/v2/apply")
 @app.post("/api/import/v1/apply")
 @app.post("/api/import/apply")
 def apply(body: Apply):
@@ -276,7 +285,10 @@ def export(
     service: str = "",
     project: str = "",
     revision: int | None = None,
+    schema_version: int | None = None,
 ):
+    if schema_version is not None and schema_version not in (1, 2):
+        raise HTTPException(422, "Поддерживается schema_version 1 или 2")
     try:
         if fmt in ("zip", "project"):
             if not project:
@@ -284,14 +296,24 @@ def export(
             row = projects.get_row(project)
             if revision is not None and row["revision"] != revision:
                 raise HTTPException(409, "Обновите проект")
-            archive = import_archive(row["files"])
+            version = schema_version or row["model"].get("schema_version", LEGACY_VERSION)
+            archive = import_archive(row["files"], version)
             if fmt == "zip":
                 return download(archive, "viewer-import.zip")
             model = versioned(row["model"])
+            if version == LEGACY_VERSION:
+                model = {
+                    **model,
+                    "schema_version": LEGACY_VERSION,
+                    "nodes": [
+                        {key: value for key, value in node.items() if key != "internals"}
+                        for node in model["nodes"]
+                    ],
+                }
             return download(
                 zipped(
                     {
-                        "manifest.json": manifest(),
+                        "manifest.json": manifest(version),
                         "DocViewer.html": offline(model),
                         "architecture.json": json.dumps(
                             model, ensure_ascii=False, indent=2
@@ -300,7 +322,7 @@ def export(
                         **artifacts(model),
                         **{
                             "services/" + path: text
-                            for path, text in row["files"].items()
+                            for path, text in tag_files(row["files"], version).items()
                         },
                     }
                 ),
@@ -313,6 +335,15 @@ def export(
         else:
             data = demo() if revision == 0 else get_catalog(revision)
         model = scope(data, service)
+        if schema_version == LEGACY_VERSION:
+            model = {
+                **model,
+                "schema_version": LEGACY_VERSION,
+                "nodes": [
+                    {key: value for key, value in node.items() if key != "internals"}
+                    for node in model["nodes"]
+                ],
+            }
     except KeyError:
         raise HTTPException(404, "Сервис не найден")
     if fmt == "html":

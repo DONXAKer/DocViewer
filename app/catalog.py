@@ -8,9 +8,10 @@ from pathlib import PurePosixPath as Path
 import networkx as nx
 
 from .analysis_data import attach_reports
-from .format import VERSION, check_manifest
+from .format import check_manifest
 from .importers import merge, read_service
 from .importers.v1 import Service
+from .internals import validate_resources
 from .object_merge import apply_rules
 from .plant import parse
 from .schema_choices import apply_decisions
@@ -81,6 +82,8 @@ def catalog(docs):
     decisions = {}
     rules = []
     reports = {}
+    versions = set()
+    internal_services = []
 
     def node(uid, kind, name, **details):
         nodes[uid] = dict(id=uid, kind=kind, name=name, **details)
@@ -91,6 +94,10 @@ def catalog(docs):
 
     for key, files in sorted(docs.items()):
         s = read_service(files["service.yaml"], key + "/service.yaml")
+        versions.add(s.schema_version)
+        internals = getattr(s, "internals", None)
+        if internals:
+            internal_services.append(internals)
         reports.update({uid: r.model_dump() for uid, r in s.ai_reports.items()})
         for d in s.schema_decisions:
             decisions[d.table, d.field] = d.model_dump()
@@ -107,6 +114,11 @@ def catalog(docs):
             repository=s.repository,
             endpoints=s.endpoints,
             schedules=[job.model_dump() for job in s.schedules],
+            **(
+                {"internals": internals.model_dump(by_alias=True, exclude_none=True)}
+                if internals
+                else {}
+            ),
             markdown="\n\n".join(
                 v for k, v in files.items() if k.lower().endswith(".md")
             ),
@@ -221,13 +233,15 @@ def catalog(docs):
                 db, schema, name = name.split(":", 2)
                 details = {"db": "db:" + db, "schema": schema, "fields": []}
             node(dest, kind, name, missing=True, **details)
+    for internals in internal_services:
+        validate_resources(internals, nodes)
     links = apply_rules(nodes, edges.values(), definitions, rules, warnings)
     attach_reports(nodes, links, reports)
     apply_decisions(nodes, decisions.values())
     return {
         **({"schema_decisions": list(decisions.values())} if decisions else {}),
         **({"analyses": reports} if reports else {}),
-        "schema_version": VERSION,
+        "schema_version": max(versions, default=1),
         "nodes": list(nodes.values()),
         "edges": links,
         **({"object_merges": rules} if rules else {}),

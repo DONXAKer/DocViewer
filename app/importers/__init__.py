@@ -4,9 +4,9 @@ import yaml
 from pydantic import ValidationError
 
 from ..format import LEGACY_VERSION, check_header, require_version
-from . import v1
+from . import v1, v2
 
-IMPORTERS = {1: v1}
+IMPORTERS = {1: v1, 2: v2}
 
 
 class Loader(yaml.SafeLoader):
@@ -61,13 +61,11 @@ def merge(previous, files, target=""):
             versions.add(services[path].schema_version)
         else:
             check_header(text, path)
-    if len(versions) > 1:
-        raise ValueError("Разные версии формата в одном импорте")
     if not services and target in previous:
         service = read_service(
             previous[target]["service.yaml"], target + "/service.yaml"
         )
         services[PurePosixPath("service.yaml")] = service
         versions.add(service.schema_version)
-    version = next(iter(versions), LEGACY_VERSION)
+    version = max(versions, default=LEGACY_VERSION)
     return IMPORTERS[version].merge(previous, files, target, services)

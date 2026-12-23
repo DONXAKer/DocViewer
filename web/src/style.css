@@ -543,10 +543,26 @@ pre {
   line-height: 1.55;
   padding: 6px 3px;
 }
+.project-form .folder-field,
 .project-form label {
   display: grid;
-  gap: 7px;
+  gap: 8px;
   cursor: default;
+}
+.project-form .folder-field {
+  padding: 12px 4px;
+}
+.project-form .folder-field label {
+  padding: 0;
+}
+.folder-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+.folder-controls .outline {
+  margin: 0;
+  white-space: nowrap;
 }
 .project-form input {
   border: 1px solid var(--line);
@@ -1249,4 +1265,192 @@ article .scan-progress {
   display: block;
   color: #485e78;
   font-size: 12px;
+}
+
+.internals-view {
+  height: 100%;
+  overflow: auto;
+  padding: 0 4px 32px;
+}
+.internal-heading {
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.internal-heading h1 {
+  margin: 0 0 3px;
+  font-size: 23px;
+}
+.internal-heading small,
+.registry-row small,
+.edge-editor small {
+  display: block;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.internal-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 14px 0 10px;
+  border-bottom: 1px solid var(--line);
+}
+.internal-tabs button {
+  border-bottom: 2px solid transparent;
+  border-radius: 4px 4px 0 0;
+  background: transparent;
+}
+.internal-tabs button.selected {
+  color: var(--blue);
+  border-bottom-color: var(--blue);
+  background: #edf3fa;
+}
+.internal-inferred,
+.internal-controls label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.internal-controls {
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 12px 0;
+}
+.internal-controls select {
+  min-width: 240px;
+  max-width: 100%;
+}
+.internal-controls input[type="number"] {
+  width: 58px;
+  margin: 0;
+}
+.internal-board {
+  height: min(520px, 62vh);
+  min-height: 300px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.registry-filters {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(120px, 1fr)) minmax(160px, 2fr);
+  gap: 8px;
+  margin: 12px 0;
+}
+.registry-filters > * {
+  min-width: 0;
+  margin: 0;
+}
+.registry,
+.manual-modules,
+.ai-proposals {
+  display: grid;
+  gap: 8px;
+}
+.registry-row,
+.edge-editor,
+.module-editor {
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+.registry-row code {
+  display: block;
+  margin-top: 4px;
+  white-space: pre-wrap;
+}
+.edge-editor {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 7px;
+}
+.module-editor {
+  display: grid;
+  grid-template-columns: minmax(100px, 0.7fr) minmax(160px, 2fr) minmax(130px, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+.module-editor > * {
+  min-width: 0;
+  margin: 0;
+}
+.badge {
+  display: inline-flex;
+  width: fit-content;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  background: #edf1f5;
+}
+.badge.code,
+.badge.manual {
+  color: #14664e;
+  background: #e6f5ed;
+}
+.badge.inferred {
+  color: #755100;
+  background: #fff3d6;
+}
+.badge.unresolved {
+  color: #a1271c;
+  background: #fdecea;
+}
+.internal-paths {
+  display: grid;
+  gap: 12px;
+}
+.internal-path {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.internal-path li {
+  margin: 10px 0;
+  overflow-wrap: anywhere;
+}
+.internal-path li > small {
+  display: block;
+  color: var(--muted);
+}
+.evidence {
+  color: #52677f;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.internal-conflicts,
+.ai-proposals {
+  margin: 10px 0;
+  padding: 12px;
+  border: 1px solid #d7a33b;
+  border-radius: 8px;
+  background: #fff9e9;
+  overflow-wrap: anywhere;
+}
+.ai-proposals {
+  border-color: var(--line);
+  background: #f5f8fc;
+}
+.ai-proposals .row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.ai-proposals .row small {
+  flex-basis: 100%;
+}
+@media (max-width: 900px) {
+  .registry-filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .module-editor {
+    grid-template-columns: 1fr;
+  }
+  .edge-editor {
+    align-items: flex-start;
+    flex-direction: column;
+  }
 }

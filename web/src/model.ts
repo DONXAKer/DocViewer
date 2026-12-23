@@ -7,6 +7,10 @@ import {
   Layers,
   ListOrdered,
   Braces,
+  Component,
+  SquareFunction,
+  LogIn,
+  LogOut,
 } from "lucide-react";
 export const kinds = {
   service: ["Сервисы", Boxes, "#2665bf"],
@@ -17,8 +21,103 @@ export const kinds = {
   queue: ["Очереди", ListOrdered, "#a56507"],
   external: ["Внешние API", Globe, "#7255b5"],
   domain: ["Домены", Braces, "#2665bf"],
+  internalDomain: ["Внутренние домены", Braces, "#2665bf"],
+  module: ["Модули", Component, "#2665bf"],
+  operation: ["Операции", SquareFunction, "#7255b5"],
+  input: ["Входы", LogIn, "#087a69"],
+  output: ["Выходы", LogOut, "#be5043"],
 } as const;
 export type Kind = keyof typeof kinds;
+export type InternalStatus = "code" | "manual" | "inferred" | "unresolved";
+export type InternalDomain = {
+  id: string;
+  name: string;
+  description?: string;
+  status: InternalStatus;
+};
+export type InternalModule = {
+  id: string;
+  name: string;
+  domain?: string;
+  paths: string[];
+  kind: "functional" | "technical" | "shared";
+  status: InternalStatus;
+  missing?: boolean;
+  evidence: string[];
+};
+export type InternalInput = {
+  id: string;
+  kind: string;
+  name?: string;
+  endpoint?: string;
+  symbol?: string;
+  technical: boolean;
+  status: InternalStatus;
+  evidence: string[];
+};
+export type InternalOperation = {
+  id: string;
+  module?: string;
+  name: string;
+  symbol: string;
+  description?: string;
+  layer?: string;
+  kind: "business" | "technical";
+  status: InternalStatus;
+  missing?: boolean;
+  evidence: string[];
+};
+export type InternalOutput = {
+  id: string;
+  kind: string;
+  name?: string;
+  endpoint?: string;
+  resource?: string;
+  database?: string;
+  schema?: string;
+  table?: string;
+  cache?: string;
+  broker?: string;
+  topic?: string;
+  queue?: string;
+  event?: string;
+  path?: string;
+  access?: "read" | "write";
+  technical: boolean;
+  status: InternalStatus;
+  evidence: string[];
+};
+export type InternalEdge = {
+  from: string;
+  to: string;
+  type: string;
+  status: InternalStatus;
+  evidence: string[];
+  candidates?: string[];
+  reason?: string;
+};
+export type InternalRule = {
+  id: string;
+  kind: "module" | "domain" | "edge";
+  target: string;
+  action: "assign" | "confirm" | "reject";
+  module?: string;
+  domain?: string;
+  paths?: string[];
+  reason?: string;
+  evidence: string[];
+};
+export type Internals = {
+  internals_version: 1;
+  domains: InternalDomain[];
+  modules: InternalModule[];
+  inputs: InternalInput[];
+  operations: InternalOperation[];
+  outputs: InternalOutput[];
+  edges: InternalEdge[];
+  rules: InternalRule[];
+  conflicts: { kind: string; target: string; reason: string; candidates: string[] }[];
+};
 export type Column = {
   name: string;
   keys: string[];
@@ -27,6 +126,7 @@ export type Column = {
 };
 export type Item = {
   analysis?: import("./Analysis").Report;
+  internals?: Internals;
   aliases?: string[];
   id: string;
   kind: Kind;

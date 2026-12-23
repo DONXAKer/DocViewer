@@ -162,13 +162,13 @@ def test_importer_v1_versions_and_legacy(client):
         c.get("/api/import/v1/schema").json()["properties"]["schema_version"]["const"]
         == 1
     )
-    for value in ("2", "true", "1.0", '"1"', "null"):
+    for value in ("3", "true", "1.0", '"1"', "null"):
         error = preview(c, f"schema_version: {value}\nid: abc")
         assert error.status_code == 422 and "schema_version" in error.text
     for path, bad in [
-        ("manifest.json", '{"format":"docviewer","schema_version":2}'),
-        ("README.md", "<!-- schema_version: 2 -->"),
-        ("data.puml", "' schema_version: 2\n@startuml\n@enduml"),
+        ("manifest.json", '{"format":"docviewer","schema_version":3}'),
+        ("README.md", "<!-- schema_version: 3 -->"),
+        ("data.puml", "' schema_version: 3\n@startuml\n@enduml"),
     ]:
         result = preview(c, zipped({"service.yaml": "id: abc", path: bad}), "in.zip")
         assert result.status_code == 422 and path in result.text

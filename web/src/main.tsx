@@ -30,6 +30,7 @@ import UpdateStatus, {
   checkGenerationServer,
 } from "./UpdateStatus";
 import ObjectView from "./ObjectView";
+import InternalsView from "./Internals";
 import TableFields from "./TableFields";
 import {
   type Item,
@@ -178,13 +179,27 @@ function App() {
   const [folder, setFolder] = useState("");
   const [directory, setDirectory] = useState<Directory>();
   const selectedProject = projects.find((p) => p.id === project);
-  function browse(path = ".") {
+  const [picking, setPicking] = useState(false);
+  function browse(path?: string) {
     run(async () => {
-      const data = await api(
-        "projects/folders?path=" + encodeURIComponent(path),
-      );
-      setDirectory(data);
-      if (path !== ".") setFolder(data.path);
+      setPicking(true);
+      try {
+        if (!path) {
+          const result = await api("projects/pick-folder", {
+            method: "POST",
+            headers: { "X-DocViewer-Picker": "1" },
+          });
+          if (result.native) {
+            if (result.path) setFolder(result.path);
+            return;
+          }
+        }
+        setDirectory(
+          await api("projects/folders?path=" + encodeURIComponent(path || ".")),
+        );
+      } finally {
+        setPicking(false);
+      }
     });
   }
   async function switchProject(pid: string, data?: Model) {
@@ -213,7 +228,6 @@ function App() {
     setFolder(data?.folder || "");
     setDirectory(undefined);
     modal("project");
-    browse();
   }
   const [progress, setProgress] = useState<ScanStatus>();
   function scanProject(create: boolean) {
@@ -280,7 +294,7 @@ function App() {
   const [id, select] = useState(readHash);
   const navigation = React.useRef(id);
   const [mode, setMode] = useState<
-    "all" | "domains" | "er" | "impact" | "object"
+    "all" | "domains" | "er" | "impact" | "object" | "internals"
   >("all");
   const [selectedEdge, pickEdge] = useState("");
   useEffect(() => pickEdge(""), [mode, project, model, id]);
@@ -939,7 +953,9 @@ function App() {
                     ? "ER · "
                     : mode === "object"
                       ? "Связи · "
-                      : "Влияние · ") + root?.name}
+                      : mode === "internals"
+                        ? "Внутренняя карта · "
+                        : "Влияние · ") + (mode === "internals" ? current?.name : root?.name)}
             </h2>
             <div className="grow" />
             {home && !offline && !demo && !!model.object_merges?.length && (
@@ -1058,7 +1074,50 @@ function App() {
               </button>
             </div>
           )}
-          {mode === "object" && current ? (
+          {mode === "internals" && current?.internals ? (
+            <InternalsView
+              key={[project, model.revision, current.id].join(":")}
+              item={current}
+              revision={model.revision}
+              project={project}
+              close={() => {
+                setMode("all");
+                setAnchor("");
+                select("");
+                navigation.current = "";
+                if (readHash()) location.hash = "";
+              }}
+              busy={busy}
+              save={
+                !offline && !demo
+                  ? async (internals) => {
+                      setBusy(true);
+                      try {
+                        const data = await api("internals", {
+                          method: "PATCH",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            project,
+                            service: current.id,
+                            revision: model.revision,
+                            internals,
+                          }),
+                        });
+                        setModel(data);
+                        if (project) setProjects(await api("projects"));
+                      } finally {
+                        setBusy(false);
+                      }
+                    }
+                  : undefined
+              }
+              request={project && !offline ? api : undefined}
+              applied={(data) => {
+                setModel(data);
+                if (project) void api("projects").then(setProjects);
+              }}
+            />
+          ) : mode === "object" && current ? (
             <ObjectView
               key={[project, model.revision, current.id].join(":")}
               item={current}
@@ -1139,6 +1198,7 @@ function App() {
                 setMode("er");
                 setAnchor(current.id);
               }}
+              openInternals={() => setMode("internals")}
             />
           ) : (
             <>
@@ -1176,7 +1236,7 @@ function App() {
             </>
           )}
         </section>
-        {selectedLinks.length > 0 && mode !== "object" ? (
+        {selectedLinks.length > 0 && !["object", "internals"].includes(mode) ? (
           <Connection
             key={selectedEdge}
             links={selectedLinks}
@@ -1192,7 +1252,7 @@ function App() {
           />
         ) : (
           current &&
-          mode !== "object" && (
+          !["object", "internals"].includes(mode) && (
             <aside className="inspect" key={current.id}>
               <div className="line">
                 <ItemIcon n={current} />
@@ -1511,36 +1571,40 @@ function App() {
                     onChange={(e) => setName(e.target.value)}
                   />
                 </label>
-                <label>
-                  Папка исходников
-                  <input
-                    required
-                    placeholder={directory?.path || "Путь к проекту"}
-                    value={folder}
-                    onChange={(e) => setFolder(e.target.value)}
-                  />
-                </label>
-                <label>
-                  Схема БД
-                  <input
-                    placeholder="Автоматически, например public"
-                    maxLength={81}
-                    value={dbSchema}
-                    onChange={(e) => setDbSchema(e.target.value)}
-                  />
-                </label>
-                <p>
-                  Схема для таблиц без префикса, например sales. Пустое поле
-                  берёт схему из настроек проекта или public.
-                </p>
+                <div className="folder-field">
+                  <label htmlFor="project-folder">Папка исходников</label>
+                  <div className="folder-controls">
+                    <input
+                      id="project-folder"
+                      required
+                      placeholder="Путь к проекту"
+                      value={folder}
+                      disabled={picking}
+                      onChange={(e) => setFolder(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="outline"
+                      disabled={busy}
+                      onClick={() => directory ? setDirectory(undefined) : browse()}
+                    >
+                      <Folder size={16} />
+                      {picking ? "Открываю…" : directory ? "Отмена" : "Обзор…"}
+                    </button>
+                  </div>
+                </div>
                 {directory && (
                   <div className="directories">
                     <button
                       type="button"
                       className="row"
-                      onClick={() => setFolder(directory.path)}
+                      disabled={busy}
+                      onClick={() => {
+                        setFolder(directory.path);
+                        setDirectory(undefined);
+                      }}
                     >
-                      Выбрать {directory.path}
+                      Выбрать эту папку · {directory.path}
                     </button>
                     {directory.parent && (
                       <button
@@ -1567,12 +1631,25 @@ function App() {
                     ))}
                   </div>
                 )}
+                <label>
+                  Схема БД
+                  <input
+                    placeholder="Автоматически, например public"
+                    maxLength={81}
+                    value={dbSchema}
+                    onChange={(e) => setDbSchema(e.target.value)}
+                  />
+                </label>
+                <p>
+                  Схема для таблиц без префикса, например sales. Пустое поле
+                  берёт схему из настроек проекта или public.
+                </p>
                 <button
                   type="submit"
                   className="primary"
                   disabled={busy || !folder.trim() || !name.trim()}
                 >
-                  {busy
+                  {busy && !picking
                     ? "Чтение…"
                     : editing
                       ? "Сохранить и перечитать"

@@ -1,0 +1,9 @@
+{
+  "paths": [
+    {"input": "POST /orders", "operations": ["create", "save", "publish"], "write": "public.orders", "publish": "order.created", "status": "code"},
+    {"input": "GET /orders", "operations": ["list"], "read": "public.orders", "publish": null},
+    {"input": "topic:payment.completed", "operations": ["accept", "update"], "write": "public.orders"},
+    {"input": "schedule", "operations": ["expireUnpaidOrders"], "write": null}
+  ],
+  "cycle_free": true
+}

@@ -1,0 +1,9 @@
+{
+  "paths": [
+    {"input": "POST /orders", "operations": ["create_order", "save_order", "publish_created"], "write": "public.orders", "publish": "order.created"},
+    {"input": "GET /orders", "operations": ["list_orders"], "read": "public.orders", "publish": null},
+    {"input": "schedule", "operations": ["expire_unpaid_orders"], "write": null}
+  ],
+  "inferred_cross_file_calls": true,
+  "cycle_free": true
+}

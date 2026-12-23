@@ -14,6 +14,8 @@ def build():
         for name in (
             "README.md",
             "START-HERE.md",
+            "docs/service-interfaces.md",
+            "docs/service-internals.md",
             "Start.command",
             "Start.cmd",
             ".env.example",
