@@ -149,7 +149,11 @@ def analyze(root, out, home, state, args, warnings):
                 progress("Анализ файлов", str(p), done, total)
             done += 1
             shared_facts.extend(
-                {"kind": "endpoint", "source": str(p), "value": clean(op)}
+                {
+                    **op,
+                    "source": f"{p}:1",
+                    "value": clean(op.get("value", op.get("channel", ""))),
+                }
                 for op in contracts[p]
             )
             if migration(p, t):

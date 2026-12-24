@@ -144,6 +144,38 @@ def publish_created():
     )
 
 
+def test_openapi_and_asyncapi_descriptions(tmp_path, monkeypatch):
+    root = tmp_path / "contracts"
+    root.mkdir()
+    monkeypatch.setenv("DOCVIEWER_HOME", str(tmp_path / "state"))
+    (root / "requirements.txt").write_text("fastapi")
+    (root / "openapi.yaml").write_text("""openapi: 3.0.0
+paths:
+  /orders:
+    post:
+      summary: Создать заказ
+      description: Сохраняет заказ и возвращает его идентификатор.
+""")
+    (root / "asyncapi.yaml").write_text("""asyncapi: 2.6.0
+channels:
+  order.created:
+    publish:
+      summary: Заказ создан
+      description: Публикация для платёжного сервиса.
+  payment.completed:
+    subscribe:
+      summary: Оплата получена
+""")
+    model = run([str(root), "--no-ai", "--non-interactive"])
+    internals = next(node for node in model["nodes"] if node["kind"] == "service")["internals"]
+    api = next(entry for entry in internals["inputs"] if entry.get("endpoint") == "POST /orders")
+    published = next(entry for entry in internals["outputs"] if entry.get("topic") == "order.created")
+    consumed = next(entry for entry in internals["inputs"] if entry.get("topic") == "payment.completed")
+    assert api["description"] == "Создать заказ\nСохраняет заказ и возвращает его идентификатор."
+    assert published["description"] == "Заказ создан\nПубликация для платёжного сервиса."
+    assert consumed["description"] == "Оплата получена"
+
+
 def test_modules_and_unresolved_overloads():
     group = {
         Path("src/main/java/com/shop/orders/OrderController.java"): """class OrderController {
@@ -157,6 +189,7 @@ public void save(String value) {}
 public void save(Integer value) {}
 }""",
         Path("src/main/java/com/shop/shared/Ids.java"): "class Ids {\npublic void create() {}\n}",
+        Path("src/main/java/com/shop/util/Log.java"): "class Log {\npublic void write() {}\n}",
     }
     spec = {"id": "shop"}
     from scanner.schema import Schema
@@ -165,10 +198,116 @@ public void save(Integer value) {}
     internals = read_service(yaml.safe_dump(spec), "service.yaml").internals
     assert len(internals.domains) == 2
     assert any(module.kind == "shared" and not module.domain for module in internals.modules)
+    assert next(op for op in internals.operations if op.symbol.endswith("Log.write()")).kind == "technical"
     billing = next(op for op in internals.operations if op.symbol.endswith("BillingService.charge()"))
     ambiguous = next(edge for edge in internals.edges if edge.source == billing.id and edge.kind == "calls")
     assert ambiguous.status == "unresolved"
     assert len(ambiguous.candidates) == 2
+
+
+def test_inherited_service_call_is_resolved_to_implementation():
+    group = {
+        Path("src/main/java/shop/BlankController.java"): """class BlankController {
+private final BlankService service;
+public void saveBlank() { service.update(); }
+}""",
+        Path("src/main/java/shop/BlankService.java"): "interface BlankService {}",
+        Path("src/main/java/shop/BlankServiceImpl.java"): """class BlankServiceImpl extends BaseService implements BlankService {
+String getTableName() { return "records"; }
+}""",
+        Path("src/main/java/shop/BaseService.java"): """class BaseService {
+QueryDSL queryDSL;
+public void update() { updateInternal(); }
+private void updateInternal() {
+    String tableName = getTableName();
+    queryDSL.insertOrUpdate(data, tableName, userId, Collections.emptyMap());
+}
+}""",
+        Path("src/main/java/shop/OtherService.java"): "interface OtherService {}",
+        Path("src/main/java/shop/OtherServiceImpl.java"): """class OtherServiceImpl extends BaseService implements OtherService {
+String getTableName() { return "others"; }
+}""",
+        Path("src/main/java/shop/OtherController.java"): """class OtherController {
+private final OtherService service;
+public void saveOther() { service.update(); }
+}""",
+    }
+    spec = {"id": "shop"}
+    from scanner.schema import Schema
+
+    build_internals(group, Path("."), [], spec, Schema([], "public"))
+    operations = {operation["name"]: operation["id"] for operation in spec["internals"]["operations"]}
+    assert any(
+        edge["from"] == operations["saveBlank"]
+        and edge["to"] == operations["update"]
+        and edge["type"] == "calls"
+        and edge["status"] == "code"
+        for edge in spec["internals"]["edges"]
+    )
+    outputs = {item["id"]: item["name"] for item in spec["internals"]["outputs"]}
+    writes = {
+        (edge["from"], outputs[edge["to"]])
+        for edge in spec["internals"]["edges"]
+        if edge["type"] == "writes"
+    }
+    assert writes == {
+        (operations["saveBlank"], "public.records"),
+        (operations["saveOther"], "public.others"),
+    }
+
+
+def test_duplicate_symbols_get_distinct_operation_ids():
+    group = {
+        Path("src/orders.js"): """function load() {}
+function load() {}
+"""
+    }
+    spec = {"id": "shop"}
+    from scanner.schema import Schema
+
+    build_internals(group, Path("."), [], spec, Schema([], "public"))
+    internals = read_service(yaml.safe_dump(spec), "service.yaml").internals
+    operations = [operation for operation in internals.operations if operation.name == "load"]
+    assert len(operations) == 2
+    assert len({operation.id for operation in operations}) == 2
+
+
+def test_java_casts_are_not_arrow_function_operations():
+    group = {
+        Path("src/main/java/com/shop/orders/OrderService.java"): """class OrderService {
+void first() {
+    var principal = (UserPrincipal) context.getPrincipal();
+}
+void second() {
+    var principal = (UserPrincipal) context.getPrincipal();
+}
+}"""
+    }
+    spec = {"id": "shop"}
+    from scanner.schema import Schema
+
+    build_internals(group, Path("."), [], spec, Schema([], "public"))
+    internals = read_service(yaml.safe_dump(spec), "service.yaml").internals
+    assert {operation.name for operation in internals.operations} == {"first", "second"}
+
+
+def test_long_generated_symbols_fit_service_schema():
+    dependencies = ",".join(f"Dependency{i} dependency{i}" for i in range(30))
+    group = {
+        Path("src/main/java/com/shop/orders/OrderService.java"): (
+            "class OrderService {\n"
+            f"public OrderService({dependencies}) {{}}\n"
+            "}"
+        )
+    }
+    spec = {"id": "shop"}
+    from scanner.schema import Schema
+
+    build_internals(group, Path("."), [], spec, Schema([], "public"))
+    internals = read_service(yaml.safe_dump(spec), "service.yaml").internals
+    operation = next(op for op in internals.operations if op.name == "OrderService")
+    assert len(operation.symbol) == 400
+    assert operation.symbol.endswith("…")
 
 
 def test_manual_rules_survive_line_shift_and_report_deleted_module():

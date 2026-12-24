@@ -76,6 +76,10 @@ class Input(Spec):
     name: str = Field("", max_length=240)
     endpoint: str = Field("", max_length=240)
     symbol: str = Field("", max_length=300)
+    description: str = Field("", max_length=4000)
+    broker: str = Field("", max_length=100)
+    topic: str = Field("", max_length=100)
+    queue: str = Field("", max_length=100)
     technical: bool = False
     status: Status = "code"
     evidence: list[Evidence] = Field(default_factory=list, max_length=100)
@@ -110,6 +114,7 @@ class Output(Spec):
     event: str = Field("", max_length=160)
     path: str = Field("", max_length=300)
     access: Literal["read", "write"] | None = None
+    description: str = Field("", max_length=4000)
     technical: bool = False
     status: Status = "code"
     evidence: list[Evidence] = Field(default_factory=list, max_length=100)

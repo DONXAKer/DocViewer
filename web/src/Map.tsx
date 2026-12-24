@@ -37,7 +37,8 @@ type Box = Node<
 function BoxView({ data }: NodeProps<Box>) {
   const toggle = useContext(Visibility);
   const { item: n, active, distance } = data;
-  const [, Icon, color] = kinds[n.kind];
+  const [, Icon, defaultColor] = kinds[n.kind];
+  const color = n.color || defaultColor;
   return (
     <div
       className={

@@ -51,6 +51,7 @@ export type InternalInput = {
   name?: string;
   endpoint?: string;
   symbol?: string;
+  description?: string;
   technical: boolean;
   status: InternalStatus;
   evidence: string[];
@@ -83,6 +84,7 @@ export type InternalOutput = {
   event?: string;
   path?: string;
   access?: "read" | "write";
+  description?: string;
   technical: boolean;
   status: InternalStatus;
   evidence: string[];
@@ -131,6 +133,7 @@ export type Item = {
   id: string;
   kind: Kind;
   name: string;
+  color?: string;
   domain?: string;
   owner?: string;
   description?: string;
@@ -143,7 +146,7 @@ export type Item = {
   }[];
   missing?: boolean;
   repository?: string;
-  technology?: Record<string, string>;
+  technology?: Record<string, string | number>;
   engine?: string;
   broker?: string;
   db?: string;

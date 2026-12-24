@@ -1282,28 +1282,14 @@ article .scan-progress {
   font-size: 23px;
 }
 .internal-heading small,
-.registry-row small,
 .edge-editor small {
   display: block;
   color: var(--muted);
   overflow-wrap: anywhere;
 }
-.internal-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin: 14px 0 10px;
-  border-bottom: 1px solid var(--line);
-}
-.internal-tabs button {
-  border-bottom: 2px solid transparent;
-  border-radius: 4px 4px 0 0;
-  background: transparent;
-}
-.internal-tabs button.selected {
-  color: var(--blue);
-  border-bottom-color: var(--blue);
-  background: #edf3fa;
+.internals-view > .internal-inferred {
+  display: inline-flex;
+  margin-right: 16px;
 }
 .internal-inferred,
 .internal-controls label {
@@ -1321,9 +1307,14 @@ article .scan-progress {
   min-width: 240px;
   max-width: 100%;
 }
-.internal-controls input[type="number"] {
-  width: 58px;
-  margin: 0;
+.internal-search {
+  flex: 1;
+  min-width: 200px;
+}
+.internal-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 280px;
+  gap: 12px;
 }
 .internal-board {
   height: min(520px, 62vh);
@@ -1332,34 +1323,88 @@ article .scan-progress {
   border-radius: 8px;
   overflow: hidden;
 }
-.registry-filters {
+.internal-sidebar {
   display: grid;
-  grid-template-columns: repeat(4, minmax(120px, 1fr)) minmax(160px, 2fr);
-  gap: 8px;
-  margin: 12px 0;
+  align-content: start;
+  gap: 12px;
+  max-height: min(520px, 62vh);
+  overflow: auto;
 }
-.registry-filters > * {
-  min-width: 0;
+.node-details,
+.internal-legend {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.node-details h3,
+.internal-legend h3 {
+  margin: 4px 0 10px;
+}
+.node-details > div {
+  margin-top: 12px;
+}
+.node-details small,
+.node-details code {
+  display: block;
+}
+.node-details code {
+  margin-top: 3px;
+  white-space: pre-wrap;
+}
+.node-details ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+.node-stack {
+  margin: 8px 0 0;
+}
+.node-stack > div {
+  margin-top: 8px;
+}
+.node-stack dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+.node-stack dd {
+  margin: 2px 0 0;
+}
+.internal-legend > label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  cursor: pointer;
+  font-size: 13px;
+}
+.internal-legend > label input {
   margin: 0;
 }
-.registry,
-.manual-modules,
+.internal-legend i {
+  flex: 0 0 12px;
+  height: 12px;
+  border-radius: 3px;
+}
+.internal-board .board {
+  height: 100%;
+}
 .ai-proposals {
   display: grid;
   gap: 8px;
 }
-.registry-row,
-.edge-editor,
-.module-editor {
+.edge-editor {
   padding: 9px 10px;
   border: 1px solid var(--line);
   border-radius: 6px;
   overflow-wrap: anywhere;
 }
-.registry-row code {
-  display: block;
-  margin-top: 4px;
-  white-space: pre-wrap;
+.manual-connections {
+  margin-top: 12px;
+}
+.manual-connections > summary {
+  cursor: pointer;
+  margin-bottom: 10px;
+  font-weight: 600;
 }
 .edge-editor {
   display: flex;
@@ -1367,16 +1412,6 @@ article .scan-progress {
   align-items: center;
   gap: 12px;
   margin-bottom: 7px;
-}
-.module-editor {
-  display: grid;
-  grid-template-columns: minmax(100px, 0.7fr) minmax(160px, 2fr) minmax(130px, 1fr);
-  gap: 8px;
-  align-items: center;
-}
-.module-editor > * {
-  min-width: 0;
-  margin: 0;
 }
 .badge {
   display: inline-flex;
@@ -1398,23 +1433,6 @@ article .scan-progress {
 .badge.unresolved {
   color: #a1271c;
   background: #fdecea;
-}
-.internal-paths {
-  display: grid;
-  gap: 12px;
-}
-.internal-path {
-  padding: 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-}
-.internal-path li {
-  margin: 10px 0;
-  overflow-wrap: anywhere;
-}
-.internal-path li > small {
-  display: block;
-  color: var(--muted);
 }
 .evidence {
   color: #52677f;
@@ -1443,11 +1461,11 @@ article .scan-progress {
   flex-basis: 100%;
 }
 @media (max-width: 900px) {
-  .registry-filters {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .module-editor {
+  .internal-workspace {
     grid-template-columns: 1fr;
+  }
+  .internal-sidebar {
+    max-height: none;
   }
   .edge-editor {
     align-items: flex-start;

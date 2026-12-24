@@ -202,6 +202,18 @@ def configs(path, text, profile):
         yield {}, dict(flatten(tomllib.loads(text)))
 
 
+def contract_description(*values):
+    parts = []
+    for value in values:
+        if not isinstance(value, dict):
+            continue
+        for key in ("summary", "description"):
+            text = value.get(key)
+            if isinstance(text, str) and text.strip():
+                parts.append(clean(text))
+    return "\n".join(dict.fromkeys(parts))[:4000]
+
+
 def scan_config(sources, profile, warnings, progress=None):
     config = defaultdict(dict)
     compose = defaultdict(dict)
@@ -215,11 +227,35 @@ def scan_config(sources, profile, warnings, progress=None):
             for data, flat in configs(path, sources[path], profile):
                 if "openapi" in data or "swagger" in data or "asyncapi" in data:
                     for url, ops in (data.get("paths") or {}).items():
-                        for op in ops:
-                            if op.lower() in ("get", "put", "post", "patch", "delete"):
-                                contracts[path].append(op.upper() + " " + url)
-                    for channel in data.get("channels") or {}:
-                        contracts[path].append("channel " + channel)
+                        if not isinstance(ops, dict):
+                            continue
+                        for method, operation in ops.items():
+                            if method.lower() in ("get", "put", "post", "patch", "delete"):
+                                contracts[path].append(
+                                    {
+                                        "kind": "endpoint",
+                                        "value": method.upper() + " " + url,
+                                        "description": contract_description(operation),
+                                    }
+                                )
+                    for channel, definition in (data.get("channels") or {}).items():
+                        if not isinstance(definition, dict):
+                            continue
+                        operations = [
+                            (action, definition[action])
+                            for action in ("publish", "subscribe")
+                            if isinstance(definition.get(action), dict)
+                        ] or [("subscribe", definition)]
+                        for action, operation in operations:
+                            contracts[path].append(
+                                {
+                                    "kind": "topic",
+                                    "op": "publish" if action == "publish" else "consume",
+                                    "channel": channel,
+                                    "target": channel,
+                                    "description": contract_description(definition, operation),
+                                }
+                            )
                     continue
                 if path.stem in COMPOSE or (
                     "services" in data and path.stem.startswith("docker-compose")
@@ -435,6 +471,76 @@ def discover(sources, compose, root, warnings):
     return groups
 
 
+def stack_versions(files):
+    found = []
+
+    def add(name, version):
+        if version and "$" not in str(version):
+            found.append(f"{name} {version}")
+
+    packages = {
+        "react": "React",
+        "@nestjs/core": "NestJS",
+        "express": "Express",
+        "typescript": "TypeScript",
+        "prisma": "Prisma",
+        "sequelize": "Sequelize",
+        "typeorm": "TypeORM",
+    }
+    for path, text in files.items():
+        if path.name == "package.json":
+            try:
+                data = json.loads(text)
+                dependencies = {
+                    **data.get("devDependencies", {}),
+                    **data.get("dependencies", {}),
+                }
+                for package, name in packages.items():
+                    add(name, dependencies.get(package))
+                add("Node.js", data.get("engines", {}).get("node"))
+            except (ValueError, TypeError, AttributeError):
+                pass
+        elif path.name == "requirements.txt":
+            for match in re.finditer(
+                r"(?im)^\s*(fastapi|django|flask|sqlalchemy)(?:\[[^\]]+\])?\s*([<>=!~]=?)\s*([\w.*-]+)",
+                text,
+            ):
+                name = {"fastapi": "FastAPI", "django": "Django", "flask": "Flask", "sqlalchemy": "SQLAlchemy"}[match[1].lower()]
+                add(name, match[2] + match[3])
+        elif path.name in {"build.gradle", "build.gradle.kts"}:
+            match = re.search(
+                r"id\s+['\"]org\.springframework\.boot['\"]\s+version\s+['\"]([^'\"]+)",
+                text,
+            )
+            if match:
+                add("Spring Boot", match[1])
+            match = re.search(
+                r"(?:sourceCompatibility|targetCompatibility)\s*=\s*(?:JavaVersion\.VERSION_)?['\"]?(\d+(?:\.\d+)?)",
+                text,
+            )
+            if match:
+                add("Java", match[1])
+        elif path.name == "pom.xml":
+            try:
+                root = xml_root(text)
+                for tag in ("java.version", "maven.compiler.release", "maven.compiler.source"):
+                    value = root.findtext(".//{*}" + tag)
+                    if value:
+                        add("Java", value.strip())
+                        break
+                parent = root.find("{*}parent")
+                if parent is not None and parent.findtext("{*}artifactId") == "spring-boot-starter-parent":
+                    add("Spring Boot", parent.findtext("{*}version", "").strip())
+            except ValueError:
+                pass
+        elif path.name == "pyproject.toml":
+            try:
+                add("Python", tomllib.loads(text).get("project", {}).get("requires-python"))
+            except (ValueError, TypeError, AttributeError):
+                pass
+    return ", ".join(dict.fromkeys(found))
+
+
 def identity(path, files, cfg, deployment, root):
     name = cfg.get("spring.application.name") or cfg.get("SPRING_APPLICATION_NAME")
     name = name or deployment
@@ -510,5 +616,9 @@ def identity(path, files, cfg, deployment, root):
     ):
         stack.append("Express")
     stack.extend(enterprise_stack(files))
-    tech = {"language": ", ".join(langs), "framework": ", ".join(stack)}
+    tech = {
+        "language": ", ".join(langs),
+        "framework": ", ".join(stack),
+        "versions": stack_versions(files),
+    }
     return slug(name), clean(name), {k: v for k, v in tech.items() if v}

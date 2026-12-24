@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
-import { ArrowLeft, GitBranch, Network, Save, Sparkles } from "lucide-react";
+import { ArrowLeft, Save, Sparkles } from "lucide-react";
 import MapView from "./Map";
 import {
+  kinds,
   type InternalEdge,
   type Internals,
   type Item,
@@ -9,16 +10,6 @@ import {
   type Model,
 } from "./model";
 
-type Tab = "modules" | "registry" | "scenarios" | "impact";
-type TracePath = {
-  nodes: string[];
-  edges: string[];
-  complete: boolean;
-  cycle: boolean;
-  cycle_to?: string;
-  truncated: boolean;
-  unresolved: string[];
-};
 type Request = (url: string, options?: RequestInit) => Promise<any>;
 type Props = {
   item: Item;
@@ -31,15 +22,6 @@ type Props = {
   applied?: (model: Model) => void;
 };
 
-const execution = new Set([
-  "handles",
-  "calls",
-  "dispatches",
-  "publishes",
-  "reads",
-  "writes",
-  "returns",
-]);
 const edgeKey = (edge: InternalEdge) =>
   JSON.stringify([
     edge.from,
@@ -68,81 +50,6 @@ function manualId(prefix: string, value: string) {
   return `${prefix}:${name.slice(0, 70)}-${hash(value)}`;
 }
 
-export function internalTrace(
-  internals: Internals,
-  start: string,
-  direction: "in" | "out",
-  depth: number,
-  inferred: boolean,
-  access: "all" | "read" | "write" = "all",
-) {
-  const outgoing = new Map<string, InternalEdge[]>();
-  const incoming = new Map<string, InternalEdge[]>();
-  const unresolved = new Map<string, InternalEdge[]>();
-  const add = (map: Map<string, InternalEdge[]>, key: string, edge: InternalEdge) => {
-    if (!map.has(key)) map.set(key, []);
-    map.get(key)!.push(edge);
-  };
-  for (const edge of internals.edges) {
-    if (!execution.has(edge.type)) continue;
-    if (
-      access !== "all" &&
-      ["reads", "writes"].includes(edge.type) &&
-      edge.type !== (access === "read" ? "reads" : "writes")
-    )
-      continue;
-    if (edge.status === "unresolved") {
-      add(unresolved, edge.from, edge);
-      continue;
-    }
-    if (edge.status === "inferred" && !inferred) continue;
-    add(outgoing, edge.from, edge);
-    add(incoming, edge.to, edge);
-  }
-  const adjacency = direction === "out" ? outgoing : incoming;
-  const outputIds = new Set(internals.outputs.map((item) => item.id));
-  const inputIds = new Set(internals.inputs.map((item) => item.id));
-  const paths: TracePath[] = [];
-  let visits = 0;
-  function walk(nodes: string[], edges: string[]) {
-    if (paths.length >= 500 || visits >= 10000) return;
-    visits++;
-    const current = nodes[nodes.length - 1];
-    const terminal = direction === "out" ? outputIds.has(current) : inputIds.has(current);
-    const broken = direction === "out" ? unresolved.get(current) || [] : [];
-    const next = adjacency.get(current) || [];
-    if (!edges.length && !next.length && !broken.length) return;
-    if (terminal || edges.length >= depth || !next.length || broken.length) {
-      paths.push({
-        nodes: [...nodes],
-        edges: [...edges],
-        complete: terminal && !broken.length,
-        cycle: false,
-        truncated: edges.length >= depth && !!next.length,
-        unresolved: broken.map(edgeKey),
-      });
-      if (terminal) return;
-    }
-    for (const edge of next) {
-      const other = direction === "out" ? edge.to : edge.from;
-      if (nodes.includes(other)) {
-        paths.push({
-          nodes: [...nodes, other],
-          edges: [...edges, edgeKey(edge)],
-          complete: false,
-          cycle: true,
-          cycle_to: other,
-          truncated: false,
-          unresolved: [],
-        });
-      } else walk([...nodes, other], [...edges, edgeKey(edge)]);
-      if (paths.length >= 500) break;
-    }
-  }
-  walk([start], []);
-  return { paths, limited: paths.length >= 500 || visits >= 10000 };
-}
-
 function nodeName(internals: Internals, id: string) {
   const all = [
     ...internals.inputs,
@@ -161,113 +68,270 @@ function nodeName(internals: Internals, id: string) {
   );
 }
 
-function moduleModel(internals: Internals, collapsed: boolean, inferred: boolean) {
-  const operations = new Map(internals.operations.map((item) => [item.id, item]));
-  const refs = new Map<string, string>();
+const inputTypes: Record<string, { label: string; color: string }> = {
+  http: { label: "HTTP API", color: "#2665bf" },
+  webhook: { label: "Webhook API", color: "#2665bf" },
+  schedule: { label: "Планировщик", color: "#a56507" },
+  topic: { label: "Kafka / топик", color: "#a56507" },
+  queue: { label: "Очередь сообщений", color: "#a56507" },
+  telegram: { label: "Telegram", color: "#7255b5" },
+  cli: { label: "Команда CLI", color: "#52677f" },
+  websocket: { label: "WebSocket", color: "#087a69" },
+  file: { label: "Файловое событие", color: "#087a69" },
+};
+const statusLabels: Record<string, string> = {
+  code: "Подтверждено кодом",
+  manual: "Подтверждено вручную",
+  inferred: "Предположение",
+  unresolved: "Требует проверки",
+};
+const stackLabels: Record<string, string> = {
+  language: "Языки",
+  framework: "Фреймворки и библиотеки",
+  versions: "Версии",
+};
+
+const flowLabels: Record<string, string> = {
+  handles: "обрабатывает",
+  calls: "вызывает",
+  dispatches: "передаёт",
+  returns: "ответ",
+  reads: "читает",
+  writes: "записывает",
+  publishes: "публикует",
+  scenario: "в сценарии",
+};
+
+function interfaceModel(
+  internals: Internals,
+  start: string,
+  view: "api" | "data",
+  inferred: boolean,
+  access: "all" | "read" | "write",
+  showTechnical: boolean,
+) {
+  const inputs = new Map(internals.inputs.map((entry) => [entry.id, entry]));
+  const operations = new Map(internals.operations.map((entry) => [entry.id, entry]));
+  const outputs = new Map(internals.outputs.map((entry) => [entry.id, entry]));
+  const edges = internals.edges.filter(
+    (edge) =>
+      edge.status !== "unresolved" &&
+      edge.to &&
+      (edge.status !== "inferred" || inferred),
+  );
+  const reachable = new Set<string>(start ? [start] : []);
+  const queue = start ? [start] : [];
+  while (queue.length) {
+    const current = queue.shift()!;
+    for (const edge of edges) {
+      if (
+        edge.from !== current ||
+        !["handles", "calls", "dispatches"].includes(edge.type) ||
+        !operations.has(edge.to) ||
+        reachable.has(edge.to)
+      )
+        continue;
+      reachable.add(edge.to);
+      queue.push(edge.to);
+    }
+  }
+
+  let links: Link[] = [];
+  if (view === "api" && start) {
+    links = edges
+      .filter((edge) => {
+        if (!["handles", "calls", "dispatches", "returns"].includes(edge.type)) return false;
+        if (edge.type === "handles") return edge.from === start && reachable.has(edge.to);
+        if (!reachable.has(edge.from)) return false;
+        if (reachable.has(edge.to)) return edge.type !== "returns";
+        const output = outputs.get(edge.to);
+        return !!output && ["http", "http_response"].includes(output.kind);
+      })
+      .map((edge) => ({
+        source: edge.from,
+        target: edge.to,
+        kind: edge.type,
+        label: flowLabels[edge.type] || edge.type,
+      }));
+  }
+  if (view === "data") {
+    const resources = edges.filter((edge) => {
+      if (!["reads", "writes", "publishes"].includes(edge.type)) return false;
+      if (start && !reachable.has(edge.from)) return false;
+      if (access !== "all" && edge.type !== (access === "read" ? "reads" : "writes"))
+        return false;
+      const output = outputs.get(edge.to);
+      return !!output && !["http", "http_response"].includes(output.kind);
+    });
+    links = resources.map((edge) => ({
+      source: edge.from,
+      target: edge.to,
+      kind: edge.type,
+      label: flowLabels[edge.type] || edge.type,
+    }));
+    if (start && resources.length)
+      links.push(
+        ...[...new Set(resources.map((edge) => edge.from))].map((id) => ({
+          source: start,
+          target: id,
+          kind: "scenario",
+          label: flowLabels.scenario,
+        })),
+      );
+  }
+
+  if (!showTechnical) {
+    const technical = new Set(
+      internals.operations.filter((entry) => entry.kind === "technical").map((entry) => entry.id),
+    );
+    for (const id of technical) {
+      const incoming = links.filter((edge) => edge.target === id);
+      const outgoing = links.filter((edge) => edge.source === id);
+      links = links.filter((edge) => edge.source !== id && edge.target !== id);
+      for (const before of incoming)
+        for (const after of outgoing) {
+          if (before.source === after.target) continue;
+          links.push({ ...after, source: before.source, target: after.target });
+        }
+    }
+  }
+
+  const ids = new Set(links.flatMap((edge) => [edge.source, edge.target]));
   const nodes: Item[] = [];
-  for (const module of internals.modules) {
-    const id = collapsed && module.domain ? module.domain : module.id;
-    refs.set(module.id, id);
-    if (!nodes.some((item) => item.id === id))
+  for (const id of ids) {
+    const input = inputs.get(id);
+    if (input) {
+      const type = inputTypes[input.kind];
       nodes.push({
         id,
-        kind: collapsed && module.domain ? "internalDomain" : "module",
-        name:
-          collapsed && module.domain
-            ? internals.domains.find((domain) => domain.id === module.domain)?.name || id
-            : module.name,
-        missing: module.missing,
+        kind: "input",
+        name: input.name || input.endpoint || id,
+        color: type?.color,
+        domain: type?.label || input.kind,
       });
-  }
-  const edges: Link[] = [];
-  const counts = new Map<string, number>();
-  for (const edge of internals.edges) {
-    if (edge.status === "unresolved" || (edge.status === "inferred" && !inferred)) continue;
-    let source = edge.from;
-    let target = edge.to;
-    if (edge.type !== "depends_on") {
-      const from = operations.get(source);
-      const to = operations.get(target);
-      if (!from?.module || !to?.module) continue;
-      source = from.module;
-      target = to.module;
+      continue;
     }
-    source = refs.get(source) || source;
-    target = refs.get(target) || target;
-    if (source === target) continue;
-    const key = `${source}\0${target}\0${edge.type}`;
-    counts.set(key, (counts.get(key) || 0) + 1);
-    if (counts.get(key)! > 1) continue;
-    edges.push({
-      source,
-      target,
-      kind: edge.type,
-      label: edge.type,
+    const operation = operations.get(id);
+    if (operation) {
+      nodes.push({
+        id,
+        kind: "operation",
+        name: operation.name,
+        domain: operation.layer || "операция",
+      });
+      continue;
+    }
+    const output = outputs.get(id);
+    if (!output) continue;
+    const kind: Item["kind"] = output.table
+      ? "table"
+      : output.database
+        ? "db"
+        : output.cache
+          ? "cache"
+          : output.topic
+            ? "topic"
+            : output.queue
+              ? "queue"
+              : output.kind === "http"
+                ? "external"
+                : "output";
+    nodes.push({
+      id,
+      kind,
+      name:
+        output.name ||
+        output.endpoint ||
+        output.resource ||
+        [output.database, output.schema, output.table].filter(Boolean).join(" · ") ||
+        id,
     });
   }
-  for (const edge of edges) {
-    const key = `${edge.source}\0${edge.target}\0${edge.kind}`;
-    edge.label = `${counts.get(key)} · ${edge.kind}`;
-  }
-  return { nodes, edges, warnings: [], revision: 0 } as Model;
+  return { nodes, edges: links, warnings: [], revision: 0 } as Model;
 }
 
-function PathList({
+function NodeDetails({
   internals,
-  paths,
+  id,
+  technology,
 }: {
   internals: Internals;
-  paths: TracePath[];
+  id: string;
+  technology?: Record<string, string | number>;
 }) {
-  const edges = new Map(internals.edges.map((edge) => [edgeKey(edge), edge]));
-  if (!paths.length) return <p>Пути с выбранными фильтрами не найдены.</p>;
+  const [stackOpen, setStackOpen] = useState(false);
+  const input = internals.inputs.find((entry) => entry.id === id);
+  const operation = internals.operations.find((entry) => entry.id === id);
+  const output = internals.outputs.find((entry) => entry.id === id);
+  const node = input || operation || output;
+  if (!node) return <p>Выберите узел на схеме, чтобы увидеть подробности.</p>;
+  const name = node.name || ("endpoint" in node ? node.endpoint : "") || id;
+  const type = input
+    ? inputTypes[input.kind]?.label || input.kind
+    : operation
+      ? "Метод / операция"
+      : output?.kind === "http_response"
+        ? "Ответ API"
+        : output?.kind === "http"
+          ? "Внешний API"
+          : output?.kind === "database"
+            ? "Таблица базы данных"
+            : output?.kind === "cache"
+              ? "Кэш"
+              : output?.kind === "topic"
+                ? "Kafka / топик"
+                : output?.kind === "queue"
+                  ? "Очередь сообщений"
+                  : output?.kind || "Выход";
+  const resource = output
+    ? [output.database, output.schema, output.table, output.cache, output.broker, output.topic, output.queue, output.path]
+        .filter(Boolean)
+        .join(" · ")
+    : "";
   return (
-    <div className="internal-paths">
-      {paths.map((path, index) => (
-        <article className="internal-path" key={index}>
-          <div className="line">
-            <strong>Ветвь {index + 1}</strong>
-            {path.complete && <span className="badge code">завершена</span>}
-            {path.cycle && <span className="badge unresolved">цикл → {nodeName(internals, path.cycle_to!)}</span>}
-            {path.truncated && <span className="badge inferred">ограничение глубины</span>}
-            {!path.complete && !path.cycle && !path.truncated && (
-              <span className="badge unresolved">обрыв</span>
-            )}
-          </div>
-          <ol>
-            {path.nodes.map((id, i) => {
-              const edge = edges.get(path.edges[i]);
-              return (
-                <li key={`${id}:${i}`}>
-                  <span>{nodeName(internals, id)}</span>
-                  <small title={id}>{id}</small>
-                  {edge && (
-                    <div className="evidence">
-                      {edge.type} · {edge.status} · {edge.evidence.join(", ") || "без ссылки"}
-                      {!!edge.candidates?.length && (
-                        <> · кандидаты: {edge.candidates.map((candidate) => nodeName(internals, candidate)).join(", ")}</>
-                      )}
-                    </div>
-                  )}
-                </li>
-              );
-            })}
-          </ol>
-          {path.unresolved.map((key) => {
-            const edge = edges.get(key);
-            if (!edge) return null;
-            return (
-              <div className="internal-conflicts" key={key}>
-                {edge.reason || "Цель не установлена"} · {edge.evidence.join(", ")}
-                {!!edge.candidates?.length && (
-                  <div>Кандидаты: {edge.candidates.map((id) => nodeName(internals, id)).join(", ")}</div>
-                )}
+    <section className="node-details">
+      <small>{type}</small>
+      <h3>{name}</h3>
+      <span className={`badge ${node.status}`}>{statusLabels[node.status] || node.status}</span>
+      <div>
+        <button
+          className="outline node-stack-button"
+          aria-expanded={stackOpen}
+          onClick={() => setStackOpen((open) => !open)}
+        >
+          Стек
+        </button>
+        {stackOpen && (
+          <dl className="node-stack">
+            {Object.entries(technology || {}).map(([key, value]) => (
+              <div key={key}>
+                <dt>{stackLabels[key] || key}</dt>
+                <dd>{value}</dd>
               </div>
-            );
-          })}
-        </article>
-      ))}
-    </div>
+            ))}
+            {!Object.keys(technology || {}).length && <p>Сведения о стеке не найдены.</p>}
+          </dl>
+        )}
+      </div>
+      {node.description && <p>{node.description}</p>}
+      {operation?.symbol && (
+        <div><small>Квалифицированное имя</small><code>{operation.symbol}</code></div>
+      )}
+      {input?.endpoint && input.endpoint !== name && (
+        <div><small>Адрес / расписание</small><code>{input.endpoint}</code></div>
+      )}
+      {!!resource && <div><small>Ресурс</small><code>{resource}</code></div>}
+      {operation?.module && (
+        <div><small>Модуль</small><span>{nodeName(internals, operation.module)}</span></div>
+      )}
+      <div>
+        <small>Файл и строка</small>
+        {!!node.evidence.length && (
+          <ul>{node.evidence.map((ref) => <li key={ref}><code>{ref}</code></li>)}</ul>
+        )}
+        {!node.evidence.length && <p>Ссылка на исходник не найдена.</p>}
+      </div>
+    </section>
   );
 }
 
@@ -282,54 +346,92 @@ export default function InternalsView({
   applied,
 }: Props) {
   const [draft, setDraft] = useState(() => clone(item.internals!));
-  const [tab, setTab] = useState<Tab>("modules");
-  const [collapsed, setCollapsed] = useState(false);
+  const initialInput =
+    item.internals!.inputs.find((input) =>
+      item.internals!.edges.some(
+        (edge) => edge.from === input.id && edge.type === "handles" && edge.status !== "unresolved",
+      ),
+    ) || item.internals!.inputs[0];
   const [inferred, setInferred] = useState(false);
-  const [selectedModule, setSelectedModule] = useState("");
+  const [showTechnical, setShowTechnical] = useState(false);
+  const [selectedFlow, setSelectedFlow] = useState("");
   const [hidden, setHidden] = useState<string[]>([]);
-  const [direction, setDirection] = useState("");
-  const [kind, setKind] = useState("");
-  const [technical, setTechnical] = useState("");
-  const [confidence, setConfidence] = useState("");
-  const [query, setQuery] = useState("");
-  const [start, setStart] = useState(item.internals!.inputs[0]?.id || "");
-  const [resource, setResource] = useState(item.internals!.outputs[0]?.id || "");
-  const [depth, setDepth] = useState(8);
+  const [excludedTypes, setExcludedTypes] = useState<string[]>([]);
+  const [inputQuery, setInputQuery] = useState(
+    initialInput?.name || initialInput?.endpoint || "",
+  );
+  const [start, setStart] = useState(initialInput?.id || "");
   const [access, setAccess] = useState<"all" | "read" | "write">("all");
   const [dirty, setDirty] = useState(false);
   const [error, setError] = useState("");
   const [waiting, setWaiting] = useState(false);
-  const [newDomain, setNewDomain] = useState("");
-  const [newPath, setNewPath] = useState("");
   const [proposals, setProposals] = useState<any>();
   const [selectedDomains, setSelectedDomains] = useState<number[]>([]);
   const [selectedOperations, setSelectedOperations] = useState<number[]>([]);
-  const graph = useMemo(() => {
-    const value = moduleModel(draft, collapsed, inferred);
+  const apiGraph = useMemo(() => {
+    const value = interfaceModel(draft, start, "api", inferred, "all", showTechnical);
     value.nodes = value.nodes.filter((node) => !hidden.includes(node.id));
     value.edges = value.edges.filter(
       (edge) => !hidden.includes(edge.source) && !hidden.includes(edge.target),
     );
     return value;
-  }, [draft, collapsed, inferred, hidden]);
-  const scenarios = start
-    ? internalTrace(draft, start, "out", depth, inferred)
-    : { paths: [], limited: false };
-  const impact = resource
-    ? internalTrace(draft, resource, "in", depth, inferred, access)
-    : { paths: [], limited: false };
-  const kinds = [...new Set([...draft.inputs, ...draft.outputs].map((entry) => entry.kind))];
-  const registry = [...draft.inputs.map((entry) => ({ ...entry, side: "in" })), ...draft.outputs.map((entry) => ({ ...entry, side: "out" }))]
-    .filter(
-      (entry) =>
-        (!direction || entry.side === direction) &&
-        (!kind || entry.kind === kind) &&
-        (!technical || (technical === "technical") === entry.technical) &&
-        (!confidence || entry.status === confidence) &&
-        `${entry.name || ""} ${entry.endpoint || ""} ${entry.id}`
-          .toLowerCase()
-          .includes(query.toLowerCase()),
+  }, [draft, start, inferred, showTechnical, hidden]);
+  const dataGraph = useMemo(() => {
+    const value = interfaceModel(draft, start, "data", inferred, access, showTechnical);
+    value.nodes = value.nodes.filter((node) => !hidden.includes(node.id));
+    value.edges = value.edges.filter(
+      (edge) => !hidden.includes(edge.source) && !hidden.includes(edge.target),
     );
+    return value;
+  }, [draft, start, inferred, access, showTechnical, hidden]);
+  const availableGraph = useMemo(() => {
+    const nodes = new Map(
+      [...apiGraph.nodes, ...dataGraph.nodes].map((node) => [node.id, node]),
+    );
+    const edges = new Map(
+      [...apiGraph.edges, ...dataGraph.edges].map((edge) => [
+        JSON.stringify([edge.source, edge.target, edge.kind]),
+        edge,
+      ]),
+    );
+    return {
+      nodes: [...nodes.values()],
+      edges: [...edges.values()],
+      warnings: [],
+      revision: 0,
+    } as Model;
+  }, [apiGraph, dataGraph]);
+  const connectionGraph = useMemo(() => {
+    const inputKinds = new Map(draft.inputs.map((input) => [input.id, input.kind]));
+    const typeOf = (node: Item) =>
+      node.kind === "input" ? `input:${inputKinds.get(node.id)}` : node.kind;
+    const nodes = availableGraph.nodes.filter((node) => !excludedTypes.includes(typeOf(node)));
+    const ids = new Set(nodes.map((node) => node.id));
+    return {
+      ...availableGraph,
+      nodes,
+      edges: availableGraph.edges.filter((edge) => ids.has(edge.source) && ids.has(edge.target)),
+    };
+  }, [draft, availableGraph, excludedTypes]);
+  const visibleInputs = draft.inputs.filter((input) =>
+    `${input.name || ""} ${input.endpoint || ""} ${input.kind}`
+      .toLowerCase()
+      .includes(inputQuery.toLowerCase()),
+  );
+  const inputLegend = [...new Set(draft.inputs.map((input) => input.kind))];
+  const nodeLegend = [
+    ...new Map(
+      availableGraph.nodes
+        .filter((node) => node.kind !== "input")
+        .map((node) => [node.kind, node]),
+    ).values(),
+  ];
+
+  function toggleType(type: string) {
+    setExcludedTypes((old) =>
+      old.includes(type) ? old.filter((value) => value !== type) : [...old, type],
+    );
+  }
 
   function update(change: (value: Internals) => void) {
     const next = clone(draft);
@@ -468,249 +570,140 @@ export default function InternalsView({
           </button>
         </section>
       )}
-      <nav className="internal-tabs" aria-label="Внутренняя карта">
-        {(
-          [
-            ["modules", "Модули и домены"],
-            ["registry", "Входы и выходы"],
-            ["scenarios", "Сценарии"],
-            ["impact", "Анализ влияния"],
-          ] as [Tab, string][]
-        ).map(([value, label]) => (
-          <button
-            key={value}
-            className={tab === value ? "selected" : ""}
-            onClick={() => setTab(value)}
-          >
-            {label}
-          </button>
-        ))}
-      </nav>
-      <label className="internal-inferred">
+      <label
+        className="internal-inferred"
+        title="Связи, найденные по совпадению имён или предложенные ИИ. Они не подтверждены однозначно исходным кодом."
+      >
         <input
           type="checkbox"
           checked={inferred}
           onChange={(event) => setInferred(event.target.checked)}
         />
-        Показывать гипотезы
+        Предположительные связи
+      </label>
+      <label
+        className="internal-inferred"
+        title="Показать технические операции из общих и служебных модулей. По умолчанию они сворачиваются без потери последующих связей."
+      >
+        <input
+          type="checkbox"
+          checked={showTechnical}
+          onChange={(event) => setShowTechnical(event.target.checked)}
+        />
+        Служебные операции
       </label>
 
-      {tab === "modules" && (
-        <>
+      <>
           <div className="line internal-controls">
-            <label>
-              <input
-                type="checkbox"
-                checked={collapsed}
-                onChange={(event) => setCollapsed(event.target.checked)}
-              />
-              Свернуть модули в домены
-            </label>
-            <span>{graph.nodes.length} объектов · {graph.edges.length} связей</span>
-            {!!hidden.length && (
-              <button className="outline" onClick={() => setHidden([])}>Показать все</button>
+            <input
+              className="internal-search"
+              aria-label="Вход и поиск"
+              placeholder="Вход: API, Kafka, расписание…"
+              autoComplete="off"
+              list={`internals-inputs-${item.id}`}
+              value={inputQuery}
+              onFocus={(event) => event.target.select()}
+              onChange={(event) => {
+                const query = event.target.value;
+                setInputQuery(query);
+                const label = (input: (typeof draft.inputs)[number]) =>
+                  input.name || input.endpoint || input.id;
+                const match =
+                  draft.inputs.find((input) => label(input) === query) ||
+                  draft.inputs.find((input) =>
+                    `${input.name || ""} ${input.endpoint || ""} ${input.kind}`
+                      .toLowerCase()
+                      .includes(query.toLowerCase()),
+                  );
+                if (match) {
+                  setStart(match.id);
+                  setSelectedFlow("");
+                }
+              }}
+            />
+            <datalist id={`internals-inputs-${item.id}`}>
+              {visibleInputs.map((input) => (
+                <option value={input.name || input.endpoint || input.id} key={input.id}>
+                  {inputTypes[input.kind]?.label || input.kind}
+                </option>
+              ))}
+            </datalist>
+            <select
+              aria-label="Доступ на общей схеме"
+              value={access}
+              onChange={(event) => setAccess(event.target.value as typeof access)}
+            >
+              <option value="all">Чтение и запись</option>
+              <option value="read">Только чтение</option>
+              <option value="write">Только запись</option>
+            </select>
+            <span>{connectionGraph.nodes.length} объектов · {connectionGraph.edges.length} связей</span>
+            {!!(hidden.length || excludedTypes.length) && (
+              <button
+                className="outline"
+                onClick={() => {
+                  setHidden([]);
+                  setExcludedTypes([]);
+                }}
+              >
+                Показать все
+              </button>
             )}
           </div>
-          <div className="internal-board">
-            <MapView
-              model={graph}
-              active={selectedModule}
-              choose={setSelectedModule}
-              selectedEdge=""
-              pickEdge={() => {}}
-              view={`internals:${item.id}:${collapsed}`}
-              toggleObject={(id) =>
-                setHidden((old) => (old.includes(id) ? old.filter((x) => x !== id) : [...old, id]))
-              }
-            />
-          </div>
-          {selectedModule && (
-            <section>
-              <h3>Операции · {nodeName(draft, selectedModule)}</h3>
-              {draft.operations
-                .filter((operation) => operation.module === selectedModule)
-                .map((operation) => (
-                  <div className="registry-row" key={operation.id}>
-                    <strong>{operation.name}</strong>
-                    <small>{operation.symbol} · {operation.evidence.join(", ")}</small>
-                    {save && (
-                      <select
-                        aria-label={`Модуль операции ${operation.name}`}
-                        value={operation.module || ""}
-                        onChange={(event) =>
-                          update((value) => {
-                            const target = value.operations.find((entry) => entry.id === operation.id)!;
-                            target.module = event.target.value || undefined;
-                            target.status = "manual";
-                          })
-                        }
-                      >
-                        <option value="">Не назначен</option>
-                        {draft.modules.map((module) => (
-                          <option value={module.id} key={module.id}>{module.name}</option>
-                        ))}
-                      </select>
-                    )}
-                  </div>
-                ))}
-            </section>
+          <p>Все связи выбранного входа на одном полотне: обработчики, ответы API, внешние вызовы и ресурсы данных.</p>
+          {!!connectionGraph.edges.length && (
+            <div className="internal-workspace">
+              <div className="internal-board">
+                <MapView
+                  model={connectionGraph}
+                  active={selectedFlow}
+                  choose={setSelectedFlow}
+                  selectedEdge=""
+                  pickEdge={() => {}}
+                  view={`internals-connections:${item.id}:${start}:${access}`}
+                  toggleObject={(id) =>
+                    setHidden((old) => (old.includes(id) ? old.filter((x) => x !== id) : [...old, id]))
+                  }
+                />
+              </div>
+              <aside className="internal-sidebar">
+                <NodeDetails internals={draft} id={selectedFlow} technology={item.technology} />
+                <section className="internal-legend">
+                  <h3>Легенда и типы</h3>
+                  <small>Снимите галочку, чтобы скрыть тип узлов и его связи.</small>
+                  {inputLegend.map((kind) => {
+                    const type = `input:${kind}`;
+                    return (
+                      <label key={kind}>
+                        <input
+                          type="checkbox"
+                          checked={!excludedTypes.includes(type)}
+                          onChange={() => toggleType(type)}
+                        />
+                        <i style={{ background: inputTypes[kind]?.color || "#087a69" }} />
+                        <span>{inputTypes[kind]?.label || kind}</span>
+                      </label>
+                    );
+                  })}
+                  {nodeLegend.map((node) => (
+                    <label key={node.kind}>
+                      <input
+                        type="checkbox"
+                        checked={!excludedTypes.includes(node.kind)}
+                        onChange={() => toggleType(node.kind)}
+                      />
+                      <i style={{ background: kinds[node.kind][2] }} />
+                      <span>{kinds[node.kind][0]}</span>
+                    </label>
+                  ))}
+                </section>
+              </aside>
+            </div>
           )}
-          <section>
-            <h3>Исходные переходы между операциями</h3>
-            {draft.edges
-              .filter((edge) => ["calls", "dispatches", "depends_on"].includes(edge.type))
-              .map((edge) => (
-                <details key={edgeKey(edge)}>
-                  <summary>
-                    {nodeName(draft, edge.from)} → {nodeName(draft, edge.to)} · {edge.type} · {edge.status}
-                  </summary>
-                  <div className="evidence">{edge.evidence.join(", ") || edge.reason}</div>
-                </details>
-              ))}
-          </section>
+          {!connectionGraph.edges.length && <p>Для выбранного входа связи не найдены.</p>}
           {save && (
-            <section className="manual-modules">
-              <h3>Ручные границы</h3>
-              {draft.modules.map((module, moduleIndex) => (
-                <div className="module-editor" key={module.id}>
-                  <strong>{module.name}</strong>
-                  <input
-                    aria-label={`Пути модуля ${module.name}`}
-                    value={module.paths.join(", ")}
-                    onChange={(event) =>
-                      update((value) => {
-                        value.modules[moduleIndex].paths = event.target.value
-                          .split(",")
-                          .map((path) => path.trim())
-                          .filter(Boolean);
-                        value.modules[moduleIndex].status = "manual";
-                      })
-                    }
-                  />
-                  <select
-                    aria-label={`Домен модуля ${module.name}`}
-                    value={module.domain || ""}
-                    onChange={(event) =>
-                      update((value) => {
-                        value.modules[moduleIndex].domain = event.target.value || undefined;
-                        value.modules[moduleIndex].status = "manual";
-                      })
-                    }
-                  >
-                    <option value="">Без домена</option>
-                    {draft.domains.map((domain) => (
-                      <option value={domain.id} key={domain.id}>{domain.name}</option>
-                    ))}
-                  </select>
-                </div>
-              ))}
-              <div className="line">
-                <input
-                  aria-label="Новый домен"
-                  placeholder="Новый домен"
-                  value={newDomain}
-                  onChange={(event) => setNewDomain(event.target.value)}
-                />
-                <button
-                  className="outline"
-                  disabled={!newDomain.trim()}
-                  onClick={() =>
-                    update((value) => {
-                      const name = newDomain.trim();
-                      value.domains.push({ id: manualId("domain", name), name, status: "manual" });
-                      setNewDomain("");
-                    })
-                  }
-                >
-                  Добавить домен
-                </button>
-              </div>
-              <div className="line">
-                <input
-                  aria-label="Путь нового модуля"
-                  placeholder="src/orders/"
-                  value={newPath}
-                  onChange={(event) => setNewPath(event.target.value)}
-                />
-                <button
-                  className="outline"
-                  disabled={!newPath.trim()}
-                  onClick={() =>
-                    update((value) => {
-                      const path = newPath.trim();
-                      const id = manualId("module", path);
-                      if (value.modules.some((module) => module.id === id)) return;
-                      value.modules.push({
-                        id,
-                        name: path,
-                        paths: [path],
-                        kind: "functional",
-                        status: "manual",
-                        evidence: [],
-                      });
-                      for (const operation of value.operations)
-                        if (operation.evidence.some((ref) => ref.startsWith(path))) {
-                          operation.module = id;
-                          operation.status = "manual";
-                        }
-                      setNewPath("");
-                    })
-                  }
-                >
-                  Назначить модуль по пути
-                </button>
-              </div>
-            </section>
-          )}
-        </>
-      )}
-
-      {tab === "registry" && (
-        <>
-          <div className="registry-filters">
-            <select aria-label="Направление операции" value={direction} onChange={(event) => setDirection(event.target.value)}>
-              <option value="">Все направления</option>
-              <option value="in">Входы</option>
-              <option value="out">Выходы</option>
-            </select>
-            <select aria-label="Тип операции" value={kind} onChange={(event) => setKind(event.target.value)}>
-              <option value="">Все типы</option>
-              {kinds.map((value) => <option key={value}>{value}</option>)}
-            </select>
-            <select aria-label="Служебные операции" value={technical} onChange={(event) => setTechnical(event.target.value)}>
-              <option value="">Все операции</option>
-              <option value="business">Бизнес</option>
-              <option value="technical">Служебные</option>
-            </select>
-            <select aria-label="Достоверность" value={confidence} onChange={(event) => setConfidence(event.target.value)}>
-              <option value="">Любая достоверность</option>
-              <option value="code">code</option>
-              <option value="manual">manual</option>
-              <option value="inferred">inferred</option>
-              <option value="unresolved">unresolved</option>
-            </select>
-            <input aria-label="Поиск по реестру" placeholder="Поиск" value={query} onChange={(event) => setQuery(event.target.value)} />
-          </div>
-          <div className="registry">
-            {registry.map((entry) => (
-              <div className="registry-row" key={entry.id}>
-                <span className={`badge ${entry.status}`}>{entry.side === "in" ? "вход" : "выход"}</span>
-                <strong>{entry.name || entry.endpoint || entry.id}</strong>
-                <small>{entry.kind} · {entry.status}{entry.technical ? " · служебная" : ""}</small>
-                <code>{entry.evidence.join(", ")}</code>
-              </div>
-            ))}
-          </div>
-          {draft.operations.some((operation) => !operation.module) && (
-            <section>
-              <h3>Непривязанные операции</h3>
-              {draft.operations.filter((operation) => !operation.module).map((operation) => (
-                <div className="registry-row" key={operation.id}>{operation.symbol} · {operation.evidence.join(", ")}</div>
-              ))}
-            </section>
-          )}
-          <section>
-            <h3>Переходы и ручные решения</h3>
+            <details className="manual-connections">
+            <summary>Переходы и ручные решения</summary>
             {draft.edges.map((edge, index) => (
               <div className="edge-editor" key={`${edgeKey(edge)}:${index}`}>
                 <div>
@@ -718,8 +711,7 @@ export default function InternalsView({
                   <small>{edge.type} · {edge.status} · {edge.evidence.join(", ")}</small>
                   {!!edge.candidates?.length && <small>Кандидаты: {edge.candidates.map((id) => nodeName(draft, id)).join(", ")}</small>}
                 </div>
-                {save && (
-                  <div className="line">
+                <div className="line">
                     {edge.status === "unresolved" && !!edge.candidates?.length && (
                       <select
                         aria-label="Цель перехода"
@@ -771,51 +763,12 @@ export default function InternalsView({
                     >
                       Отклонить
                     </button>
-                  </div>
-                )}
+                </div>
               </div>
             ))}
-          </section>
-        </>
-      )}
-
-      {tab === "scenarios" && (
-        <>
-          <div className="line internal-controls">
-            <GitBranch size={18} />
-            <select aria-label="Вход сценария" value={start} onChange={(event) => setStart(event.target.value)}>
-              {draft.inputs.map((input) => (
-                <option value={input.id} key={input.id}>{input.name || input.endpoint || input.id}</option>
-              ))}
-            </select>
-            <label>Глубина <input type="number" min={1} max={20} value={depth} onChange={(event) => setDepth(Number(event.target.value))} /></label>
-          </div>
-          <p>Ветви показывают возможные переходы. Порядок, обязательность и атомарность эффектов по ним не устанавливаются. Внешнее сообщение или задание начинает отдельный запуск.</p>
-          <PathList internals={draft} paths={scenarios.paths} />
-          {scenarios.limited && <p>Часть ветвей скрыта из-за ограничения обхода.</p>}
-        </>
-      )}
-
-      {tab === "impact" && (
-        <>
-          <div className="line internal-controls">
-            <Network size={18} />
-            <select aria-label="Ресурс влияния" value={resource} onChange={(event) => setResource(event.target.value)}>
-              {draft.outputs.map((output) => (
-                <option value={output.id} key={output.id}>{output.name || output.endpoint || output.id}</option>
-              ))}
-            </select>
-            <select aria-label="Операция с ресурсом" value={access} onChange={(event) => setAccess(event.target.value as typeof access)}>
-              <option value="all">Чтение и запись</option>
-              <option value="read">Только чтение</option>
-              <option value="write">Только запись</option>
-            </select>
-            <label>Глубина <input type="number" min={1} max={20} value={depth} onChange={(event) => setDepth(Number(event.target.value))} /></label>
-          </div>
-          <PathList internals={draft} paths={impact.paths} />
-          {impact.limited && <p>Часть ветвей скрыта из-за ограничения обхода.</p>}
-        </>
-      )}
+            </details>
+          )}
+      </>
     </div>
   );
 }

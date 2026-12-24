@@ -12,9 +12,10 @@ from .code import LANGS, mask
 from .common import digest, slug
 
 DECL = re.compile(
-    r"(?m)^\s*(?:(?:public|static|private|internal|protected|override|final|export|async|suspend|open|abstract)\s+)*(?:(?:def|function|fun)\s+(\w+)|(?:[\w<>.?\[\],]+\s+)?(\w+)\s*\(([^;{}]*)\)\s*(?:throws[^{]+)?\{|(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s*)?\(([^)]*)\))"
+    r"(?m)^\s*(?:(?:public|static|private|internal|protected|override|final|export|async|suspend|open|abstract)\s+)*(?:(?:def|function|fun)\s+(\w+)|(?:[\w<>.?\[\],]+\s+)?(\w+)\s*\(([^;{}]*)\)\s*(?:throws[^{]+)?\{|(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>)"
 )
 CLASS = re.compile(r"\b(?:class|interface)\s+(\w+)")
+TYPE_DECL = re.compile(r"\b(?:class|interface)\s+(\w+)([^{]*)\{")
 CALL = re.compile(r"\b(?:(\w+)\.)?(\w+)\s*\(")
 TECHNICAL = {
     "api",
@@ -262,13 +263,179 @@ def call_sites(path, text, tree, suffix):
         yield text.count("\n", 0, match.start()) + 1, receiver, name, argc
 
 
-def resolve_calls(definitions, parsed, group):
+def class_parents(group):
+    result = {}
+    for text in group.values():
+        for match in TYPE_DECL.finditer(text):
+            declaration = re.sub(r"<[^<>]*>", "", match[2])
+            parents = []
+            extends = re.search(r"\bextends\s+([\w.]+)", declaration)
+            if extends:
+                parents.append(extends[1].rsplit(".", 1)[-1])
+            implements = re.search(r"\bimplements\s+(.+)$", declaration)
+            if implements:
+                parents.extend(
+                    value.strip().rsplit(".", 1)[-1]
+                    for value in implements[1].split(",")
+                    if value.strip()
+                )
+            result[match[1]] = parents
+    return result
+
+
+def split_arguments(text):
+    result, start, depth = [], 0, 0
+    for index, char in enumerate(text):
+        if char in "(<[":
+            depth += 1
+        elif char in ")>]" and depth:
+            depth -= 1
+        elif char == "," and not depth:
+            result.append(text[start:index].strip())
+            start = index + 1
+    result.append(text[start:].strip())
+    return result
+
+
+def dynamic_table_writes(definitions, group, edges, contexts, outputs, dbschema):
+    operations = {item["id"]: item for item in definitions}
+    by_class = defaultdict(list)
+    for definition in definitions:
+        by_class[definition["class"], definition["name"]].append(definition)
+    hierarchy = class_parents(group)
+
+    def body(operation):
+        lines = group[operation["file"]].splitlines()
+        return "\n".join(lines[operation["start"] - 1 : operation["end"]])
+
+    def table_value(expression, operation, implementation, seen=None):
+        seen = set() if seen is None else seen
+        expression = expression.strip()
+        literal = re.fullmatch(r"[\"']([\w.-]+)[\"']", expression)
+        if literal:
+            return literal[1]
+        call = re.fullmatch(r"(?:\w+\.)?(\w+)\s*\(.*\)", expression, re.DOTALL)
+        if call:
+            name = call[1]
+            candidates = by_class[implementation, name]
+            if not candidates:
+                candidates = [
+                    item
+                    for parent in hierarchy.get(implementation, [])
+                    for item in by_class[parent, name]
+                ]
+            if len(candidates) == 1 and candidates[0]["id"] not in seen:
+                target = candidates[0]
+                seen.add(target["id"])
+                returned = re.search(r"\breturn\s+([^;]+);", body(target))
+                if returned:
+                    return table_value(returned[1], target, implementation, seen)
+            return None
+        if re.fullmatch(r"\w+", expression):
+            assigned = re.search(rf"\b{re.escape(expression)}\s*=\s*([^;]+);", body(operation))
+            if assigned:
+                return table_value(assigned[1], operation, implementation, seen)
+        return None
+
+    def add_write(operation, implementation, origin, visited):
+        key = operation["id"], implementation, origin
+        if key in visited:
+            return
+        visited.add(key)
+        text = body(operation)
+        for match in re.finditer(
+            r"\bqueryDSL\s*\.\s*(insertOrUpdate|update|updateDeleted)\s*\(([^;]+)\)",
+            text,
+            re.DOTALL,
+        ):
+            args = split_arguments(match[2])
+            position = 0 if match[1] == "insertOrUpdate" and len(args) == 2 else 1
+            if len(args) <= position:
+                continue
+            table = table_value(args[position], operation, implementation)
+            if not table:
+                continue
+            full = dbschema.full(table)
+            output = next(
+                (item for item in outputs if item["kind"] == "database" and item["name"] == full),
+                None,
+            )
+            if not output:
+                namespace, table_name = full.rsplit(".", 1)
+                output = {
+                    "id": local_id("out", "database::" + full),
+                    "kind": "database",
+                    "name": full,
+                    "database": "",
+                    "schema": namespace,
+                    "table": table_name,
+                    "resource": "",
+                    "evidence": [],
+                }
+                outputs.append(output)
+            evidence = f"{source_path(operation['file'])}:{operation['start'] + text.count(chr(10), 0, match.start())}"
+            if evidence not in output["evidence"]:
+                output["evidence"].append(evidence)
+            edges.append(
+                {
+                    "from": origin,
+                    "to": output["id"],
+                    "type": "writes",
+                    "status": "code",
+                    "evidence": [evidence],
+                }
+            )
+        for edge in edges:
+            target = operations.get(edge["to"])
+            if (
+                edge["from"] == operation["id"]
+                and edge["type"] == "calls"
+                and target
+                and target["file"] == operation["file"]
+                and target["class"] == operation["class"]
+            ):
+                add_write(target, implementation, origin, visited)
+
+    visited = set()
+    for (source, target), implementations in contexts.items():
+        for implementation in implementations:
+            if target in operations:
+                add_write(operations[target], implementation, source, visited)
+
+
+def resolve_calls(definitions, parsed, group, outputs=None, dbschema=None):
     by_name = defaultdict(list)
     by_class = defaultdict(list)
     for definition in definitions:
         by_name[definition["name"]].append(definition)
         by_class[definition["class"], definition["name"]].append(definition)
+    hierarchy = class_parents(group)
+
+    def inherited(class_name, name, seen=None):
+        seen = set() if seen is None else seen
+        if class_name in seen:
+            return []
+        seen.add(class_name)
+        direct = by_class[class_name, name]
+        if direct:
+            return direct
+        return [
+            item
+            for parent in hierarchy.get(class_name, [])
+            for item in inherited(parent, name, seen)
+        ]
+
+    def implementations(receiver, name):
+        methods = [
+            (item, class_name)
+            for class_name, parents in hierarchy.items()
+            if receiver in parents
+            for item in inherited(class_name, name)
+        ]
+        return list({(item["id"], class_name): (item, class_name) for item, class_name in methods}.values())
+
     edges = []
+    contexts = defaultdict(set)
     for path, tree in parsed.items():
         text = group[path]
         for line, receiver, name, argc in call_sites(path, text, tree, path.suffix):
@@ -276,12 +443,16 @@ def resolve_calls(definitions, parsed, group):
             if not source:
                 continue
             candidates = by_name[name]
+            virtual = []
             status = "inferred"
             if receiver in {"self", "this", "cls"} and source["class"]:
                 candidates = by_class[source["class"], name]
                 status = "code"
             elif receiver and receiver[0].isupper():
-                candidates = by_class[receiver, name]
+                candidates = by_class[receiver, name] or inherited(receiver, name)
+                if not candidates:
+                    virtual = implementations(receiver, name)
+                    candidates = [item for item, _ in virtual]
                 status = "code"
             elif receiver:
                 continue
@@ -307,6 +478,9 @@ def resolve_calls(definitions, parsed, group):
                 target = compatible[0]
                 if target is source:
                     continue
+                if receiver and receiver[0].isupper():
+                    classes = [class_name for item, class_name in virtual if item is target]
+                    contexts[source["id"], target["id"]].update(classes or [receiver])
                 edges.append(
                     {
                         "from": source["id"],
@@ -328,6 +502,8 @@ def resolve_calls(definitions, parsed, group):
                         "evidence": [f"{source_path(path)}:{line}"],
                     }
                 )
+    if outputs is not None and dbschema is not None:
+        dynamic_table_writes(definitions, group, edges, contexts, outputs, dbschema)
     return edges
 
 
@@ -387,11 +563,14 @@ def assign_modules(definitions, group, service_path):
             common.append(values[0])
     modules = {}
     domains = {}
-    for definition in definitions:
+    for index, definition in enumerate(definitions):
         build, functional, layer = module_parts(
             definition["file"], service_path, roots, common.copy()
         )
-        shared = functional.lower() in {"shared", "common", "util", "utils"}
+        shared = any(
+            part.lower() in {"shared", "common", "util", "utils"}
+            for part in packages[index]
+        )
         key = (build + "/" if build else "") + functional
         module_id = local_id("module", key)
         domain_id = None if shared else local_id("domain", key)
@@ -485,6 +664,8 @@ def fact_edges(facts, definitions, spec, dbschema):
                 "kind": kind,
                 "name": channel,
                 "endpoint": channel,
+                "broker": broker,
+                kind: channel,
                 "evidence": [],
             }
             edge_type = "handles"
@@ -587,6 +768,9 @@ def fact_edges(facts, definitions, spec, dbschema):
                 continue
         evidence = fact["source"]
         container = inputs if uid in inputs else outputs
+        description = fact.get("description", "")
+        if description and not container[uid].get("description"):
+            container[uid]["description"] = description
         if evidence not in container[uid]["evidence"]:
             container[uid]["evidence"].append(evidence)
         if source:
@@ -655,15 +839,25 @@ def http_responses(group, definitions, inputs, edges):
 def build_internals(group, service_path, facts, spec, dbschema):
     definitions, parsed = definition_index(group, service_path)
     domains, modules = assign_modules(definitions, group, service_path)
+    operation_ids = set()
     for definition in definitions:
-        definition["id"] = local_id("op", definition["symbol"])
+        symbol = definition["symbol"]
+        definition["id"] = local_id("op", symbol)
+        if definition["id"] in operation_ids:
+            location = f"{source_path(definition['file'])}:{definition['line']}"
+            definition["id"] = local_id("op", symbol + "@" + location)
+        operation_ids.add(definition["id"])
         definition["evidence"] = [f"{source_path(definition['file'])}:{definition['line']}"]
     operations = [
         {
             "id": item["id"],
             "module": item["module"],
             "name": item["name"],
-            "symbol": item["symbol"],
+            "symbol": (
+                item["symbol"]
+                if len(item["symbol"]) <= 400
+                else item["symbol"][:399] + "…"
+            ),
             "layer": item["layer"],
             "kind": "technical" if item["technical"] else "business",
             "evidence": item["evidence"],
@@ -674,7 +868,7 @@ def build_internals(group, service_path, facts, spec, dbschema):
     responses, returns = http_responses(group, definitions, inputs, edges)
     outputs.extend(responses)
     edges.extend(returns)
-    edges.extend(resolve_calls(definitions, parsed, group))
+    edges.extend(resolve_calls(definitions, parsed, group, outputs, dbschema))
     unique = {}
     for edge in edges:
         key = edge_key(edge)

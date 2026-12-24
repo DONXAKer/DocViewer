@@ -10,7 +10,35 @@ from app.catalog import catalog, merge, unpack
 from app.storage import metadata
 from scanner import review
 from scanner.__main__ import run
+from scanner.discovery import stack_versions
 from scanner.schema import schema
+
+
+def test_stack_versions():
+    versions = stack_versions(
+        {
+            Path("package.json"): json.dumps(
+                {
+                    "dependencies": {"react": "^18.3.1"},
+                    "engines": {"node": ">=20"},
+                }
+            ),
+            Path("requirements.txt"): "fastapi[standard]==0.115.0\n",
+            Path("build.gradle"): "plugins { id 'org.springframework.boot' version '3.1.4' }\nsourceCompatibility = '17'",
+            Path("pom.xml"): """<project><properties><java.version>21</java.version></properties></project>""",
+            Path("pyproject.toml"): '[project]\nrequires-python = ">=3.12"',
+        }
+    )
+    for expected in (
+        "React ^18.3.1",
+        "Node.js >=20",
+        "FastAPI ==0.115.0",
+        "Spring Boot 3.1.4",
+        "Java 17",
+        "Java 21",
+        "Python >=3.12",
+    ):
+        assert expected in versions
 
 
 def put(root, name, text):
