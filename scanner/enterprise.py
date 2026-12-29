@@ -4,6 +4,7 @@ import re
 import xml.etree.ElementTree as ET
 
 from .common import digest, fact
+from .source_text import masked_source
 
 VIEWS = {".xhtml", ".jsp", ".jspx"}
 DESCRIPTORS = {"web.xml", "faces-config.xml", "persistence.xml", "ejb-jar.xml"}
@@ -80,13 +81,7 @@ def view_facts(path, text):
 
 
 def mask_literals(text):
-    # Braces in quoted path parameters must not split an annotation block.
-    return re.sub(
-        r""" "(?:\\.|[^"\\])*" | '(?:\\.|[^'\\])' """,
-        lambda m: " " * len(m[0]),
-        text,
-        flags=re.VERBOSE,
-    )
+    return masked_source(text)
 
 
 def declaration_mask(text):

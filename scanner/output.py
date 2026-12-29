@@ -3,14 +3,14 @@
 import os
 import tempfile
 from contextlib import ExitStack, contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import networkx as nx
 
 from app.analysis_data import artifacts, with_reports
-from app.catalog import LIMIT, catalog, merge, unpack
+from app.catalog import LIMIT, catalog
 from app.definitions import difference_report
-from app.export import html_build, import_archive, offline
+from app.export import html_build, import_archive, modular, offline
 from app.format import (
     LEGACY_VERSION,
     MARKDOWN_HEADER,
@@ -20,12 +20,34 @@ from app.format import (
     require_version,
     tag_files,
 )
+from app.importers import validated_bundle
 from app.object_merge import write_rules
 from app.schema_choices import write_decisions
 
 from .common import digest, dump, load, yml
+from .history import history
 from .internals import restore_internals
 from .notes import apply_notes, manual_changes, read_notes
+
+
+def generated_catalog(files):
+    """Validate local documents once, without an upload ZIP round trip."""
+    documents = {}
+    for name, text in files.items():
+        path = PurePosixPath(name)
+        if (
+            path.is_absolute()
+            or ".." in path.parts
+            or path in documents
+            or "\\" in name
+            or ":" in name
+            or "\x00" in text
+            or path.suffix.lower() not in {".yaml", ".yml", ".md", ".puml"}
+        ):
+            raise ValueError(f"Недопустимый файл проекта {name}")
+        documents[path] = text
+    docs, services = validated_bundle({}, documents, local=True)
+    return catalog(docs, validated=services)
 
 
 @contextmanager
@@ -230,9 +252,8 @@ def edit_services(root, row, edits, rules=None, reports_update=None, decisions=N
         if reports_update is not None:
             files = with_reports(files, reports_update)
         archive = import_archive(files)
-        docs = merge({}, unpack([("viewer-import.zip", archive)]))
         model = {
-            **catalog(docs),
+            **generated_catalog(files),
             "revision": row["revision"] + 1,
             "folders": row["model"].get("folders", {}),
         }
@@ -282,10 +303,16 @@ def _publish(
 ):
     files = tag_files(files)
     archive = import_archive(files)
-    if len(archive) > LIMIT:
-        raise ValueError("ZIP превышает 8 МиБ. Сканируйте отдельные приложения")
-    docs = merge({}, unpack([("viewer-import.zip", archive)]))
-    model = dict(revision=revision, **catalog(docs))
+    model = dict(revision=revision, **generated_catalog(files))
+    if (
+        len(files) > 500
+        or len(archive) > LIMIT
+        or sum(len(s.encode()) for s in files.values()) + len(manifest().encode())
+        > LIMIT
+    ):
+        warnings.append(
+            "Проект превышает лимит общего импорта. Открывайте локальную карту или импортируйте сервисы по отдельности."
+        )
     model["folders"] = {
         "service:" + e["service"]: e["value"] for e in evidence if e["kind"] == "folder"
     }
@@ -313,7 +340,8 @@ def _publish(
     for table, users in readers.items():
         if len(users) > 1:
             warnings.append("Общая таблица " + table + " · " + ", ".join(sorted(users)))
-    summary = f"Сервисов {len(docs)} · объектов {len(model['nodes'])} · связей {len(model['edges'])} · вопросов {len(review.pending)} · сохранённых решений применено {review.reused}"
+    count = sum(k.endswith("/service.yaml") for k in files)
+    summary = f"Сервисов {count} · объектов {len(model['nodes'])} · связей {len(model['edges'])} · вопросов {len(review.pending)} · сохранённых решений применено {review.reused}"
     report = (
         MARKDOWN_HEADER
         + "\n# DocViewer Scanner\n\n"
@@ -469,8 +497,6 @@ def _write(
     workspace=None,
     stamp=None,
 ):
-    if len(archive) > LIMIT:
-        raise ValueError("ZIP превышает 8 МиБ. Сканируйте отдельные приложения")
     with tempfile.TemporaryDirectory(
         dir=out.parent, prefix=".docviewer-stage-"
     ) as temp:
@@ -490,6 +516,9 @@ def _write(
             **artifacts(model),
             **reports,
         }
+        if workspace is None:
+            extras["changes.json"] = dump(history(out, model))
+            extras.update({"offline/" + k: v for k, v in modular(model).items()})
         for name, value in extras.items():
             (staging / name).parent.mkdir(parents=True, exist_ok=True)
             (staging / name).write_text(value, encoding="utf8")

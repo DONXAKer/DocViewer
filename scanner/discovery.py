@@ -9,6 +9,7 @@ import yaml
 
 from app.format import OUTPUT
 
+from .adapters import DEPLOYMENTS, DOCUMENT_ADAPTERS
 from .common import SECRET, clean, digest, slug
 from .enterprise import VIEWS, enterprise_stack, persistence_urls, xml_root
 
@@ -42,6 +43,7 @@ IGNORE = {
     "site-packages",
 }
 MARKERS = {
+    *DEPLOYMENTS,
     "pom.xml",
     "build.gradle",
     "build.gradle.kts",
@@ -57,6 +59,7 @@ MARKERS = {
     "Gemfile",
 }
 SUFFIX = VIEWS | {
+    *DOCUMENT_ADAPTERS,
     ".java",
     ".kt",
     ".js",
@@ -93,6 +96,18 @@ ENTRY = re.compile(
 
 
 def candidates(root, exclude, progress):
+    ignore = root / ".docviewerignore"
+    patterns = []
+    if not ignore.is_symlink() and ignore.is_file():
+        patterns = [
+            line.strip().rstrip("/")
+            for line in ignore.read_text(encoding="utf-8-sig").splitlines()
+            if line.strip().strip("/") and not line.lstrip().startswith("#")
+        ]
+
+    def ignored(path):
+        return any(path.relative_to(root).match(pattern) for pattern in patterns)
+
     for base, dirs, names in os.walk(root):
         folder = Path(base)
         if progress:
@@ -102,6 +117,7 @@ def candidates(root, exclude, progress):
             for d in dirs
             if not d.startswith(".")
             and d not in IGNORE
+            and not ignored(folder / d)
             and not (folder / d).is_symlink()
             and (folder / d) not in exclude
             and not (folder / d / ".docviewer-scan").exists()
@@ -118,7 +134,8 @@ def candidates(root, exclude, progress):
             ):
                 continue
             if (
-                p.is_symlink()
+                ignored(p)
+                or p.is_symlink()
                 or not p.is_file()
                 or SECRET.search(name)
                 or re.search(
@@ -340,7 +357,7 @@ def discover(sources, compose, root, warnings):
     }
     explicit = {d for d in compose if any(p.is_relative_to(d) for p in sources)}
     candidates = markers | explicit
-    runnable = set(explicit)
+    runnable = set(explicit) | {p.parent for p in sources if p.name in DEPLOYMENTS}
     for p, t in sources.items():
         if p.suffix not in {
             ".java",
@@ -505,7 +522,12 @@ def stack_versions(files):
                 r"(?im)^\s*(fastapi|django|flask|sqlalchemy)(?:\[[^\]]+\])?\s*([<>=!~]=?)\s*([\w.*-]+)",
                 text,
             ):
-                name = {"fastapi": "FastAPI", "django": "Django", "flask": "Flask", "sqlalchemy": "SQLAlchemy"}[match[1].lower()]
+                name = {
+                    "fastapi": "FastAPI",
+                    "django": "Django",
+                    "flask": "Flask",
+                    "sqlalchemy": "SQLAlchemy",
+                }[match[1].lower()]
                 add(name, match[2] + match[3])
         elif path.name in {"build.gradle", "build.gradle.kts"}:
             match = re.search(
@@ -523,19 +545,29 @@ def stack_versions(files):
         elif path.name == "pom.xml":
             try:
                 root = xml_root(text)
-                for tag in ("java.version", "maven.compiler.release", "maven.compiler.source"):
+                for tag in (
+                    "java.version",
+                    "maven.compiler.release",
+                    "maven.compiler.source",
+                ):
                     value = root.findtext(".//{*}" + tag)
                     if value:
                         add("Java", value.strip())
                         break
                 parent = root.find("{*}parent")
-                if parent is not None and parent.findtext("{*}artifactId") == "spring-boot-starter-parent":
+                if (
+                    parent is not None
+                    and parent.findtext("{*}artifactId") == "spring-boot-starter-parent"
+                ):
                     add("Spring Boot", parent.findtext("{*}version", "").strip())
             except ValueError:
                 pass
         elif path.name == "pyproject.toml":
             try:
-                add("Python", tomllib.loads(text).get("project", {}).get("requires-python"))
+                add(
+                    "Python",
+                    tomllib.loads(text).get("project", {}).get("requires-python"),
+                )
             except (ValueError, TypeError, AttributeError):
                 pass
     return ", ".join(dict.fromkeys(found))
@@ -583,6 +615,9 @@ def identity(path, files, cfg, deployment, root):
     }
     langs = sorted({languages[p.suffix] for p in files if p.suffix in languages})
     frameworks = {
+        "Spring Security": r"spring-boot-starter-security|org\.springframework\.security",
+        "Prometheus": "micrometer-registry-prometheus|prometheus-client",
+        "QueryDSL": r"com\.querydsl",
         "Spring Boot": "spring-boot|SpringBootApplication",
         "FastAPI": "fastapi",
         "Django": "django",
@@ -616,6 +651,7 @@ def identity(path, files, cfg, deployment, root):
     ):
         stack.append("Express")
     stack.extend(enterprise_stack(files))
+    stack.extend(label for name, label in DEPLOYMENTS.items() if path / name in files)
     tech = {
         "language": ", ".join(langs),
         "framework": ", ".join(stack),

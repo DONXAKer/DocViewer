@@ -6,6 +6,7 @@ import traceback
 from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 from threading import get_ident
+from time import monotonic
 
 from app.export import DIST
 
@@ -60,7 +61,10 @@ def scan_project(root, out, home, args, *, client, revision=1, progress=None):
                 )
             phase = "анализ"
             stamp = source_stamp(root, {out, home}, progress)
+            started = monotonic()
             data = analyze(root, out, home, state, args, warnings)
+            log.info("Анализ · %.2f с", monotonic() - started)
+            started = monotonic()
             phase = "публикация"
             if getattr(args, "progress", None):
                 args.progress("Сохранение карты", out.name)
@@ -84,6 +88,7 @@ def scan_project(root, out, home, args, *, client, revision=1, progress=None):
                             len(node["differences"]),
                             ", ".join(clean(d["service"]) for d in node["definitions"]),
                         )
+                log.info("Публикация · %.2f с", monotonic() - started)
                 phase = "сохранение"
                 yield model, files
             log.info(

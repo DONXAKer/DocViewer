@@ -5,6 +5,7 @@ import importlib
 import re
 from functools import lru_cache
 
+from .adapters import DOCUMENT_ADAPTERS, integrations, repository_access
 from .common import SECRET, address, fact
 from .enterprise import (
     DESCRIPTORS,
@@ -19,6 +20,8 @@ from .enterprise import (
 from .relations import annotated_links, python_link
 from .schedules import python_schedules, schedules
 from .schema import field, sqlglot
+from .source_text import masked_source
+from .spring_data import namespace, query_literals, repository_facts
 
 LANGS = {
     ".java": "java",
@@ -61,10 +64,7 @@ def mask(text, ext):
             else:
                 nodes.extend(n.children)
         return raw.decode()
-    pattern = (
-        r"""(?s)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`)|/\*.*?\*/|//[^\n]*"""
-    )
-    return re.sub(pattern, lambda m: m[1] or "\n" * m[0].count("\n"), text)
+    return masked_source(text, keep_literals=True)
 
 
 def expression(arg):
@@ -114,18 +114,18 @@ def sql_access(query, source):
             ]
         except (sqlglot.errors.SqlglotError, AttributeError):
             pass
+    identifier = r'(?:"[\w-]+"|`[\w-]+`|\w+)'
     return [
         fact(
             "access",
             source,
-            name=m[2],
+            name=re.sub(r'["`\s]', "", m[2]),
             op="read" if m[1].lower() in ("from", "join") else "write",
         )
         for m in re.finditer(
-            r'(?i)\b(delete\s+from|insert\s+into|update|from|join)\s+["`]?([\w.]+)',
+            rf"(?i)\b(delete\s+from|insert\s+into|update|from|join)\s+({identifier}(?:\s*\.\s*{identifier})*)(?![\w.])",
             query,
         )
-        if not m[2].endswith(".")
     ]
 
 
@@ -631,24 +631,12 @@ def other_facts(text, path):
     ext = path.suffix
     text = mask(text, ext)
     src = lambda pos: f"{path}:{text.count(chr(10), 0, pos) + 1}"
-    if ext in {".java", ".kt"} and re.search(
-        r"\bimport\s+com\.pengrad\.telegrambot\.", text
-    ):
-        for listener in re.finditer(r"\.setUpdatesListener\s*\(", text):
-            yield fact(
-                "telegram",
-                src(listener.start()),
-                direction="in",
-                value="Получение обновлений Telegram",
-            )
-        for sender in re.finditer(r"\bSendMessage\s*\(", text):
-            if re.search(r"\.execute\s*\(", text):
-                yield fact(
-                    "telegram",
-                    src(sender.start()),
-                    direction="out",
-                    value="Отправка сообщений Telegram",
-                )
+    yield from integrations(path, text, src)
+    jvm = ext in {".java", ".kt"}
+    if jvm:
+        yield from repository_facts(text, src, sql_access, kotlin=ext == ".kt")
+    elif ext in LANGS:
+        yield from repository_access(masked_source(text), src)
     for m in re.finditer(
         r"\b(?:fs\.)?(readFileSync|writeFileSync|readFile|writeFile)\s*\(\s*" + QUOTED,
         text,
@@ -719,15 +707,6 @@ def other_facts(text, path):
                 links=links,
             )
         return
-    for m in re.finditer(
-        r"\b(\w+)Repository\.(find\w*|get\w*|save\w*|delete\w*|count|exists\w*)\(", text
-    ):
-        yield fact(
-            "model_access",
-            src(m.start()),
-            name=m[1],
-            op="write" if m[2].startswith(("save", "delete")) else "read",
-        )
     for m in re.finditer(r"\b(?:db|database)\.collection\(" + QUOTED, text):
         yield fact("collection", src(m.start()), name=m[1])
     if ext in LANGS and ("fetchBaseQuery" in text or "axiosBaseQuery" in text):
@@ -828,9 +807,12 @@ def other_facts(text, path):
         )
         if m[2] == "Cacheable":
             yield fact("cache", src(m.start()), op="read")
+    bound_literals = query_literals(text) if jvm else set()
     for m in re.finditer(
         r"""(?is)["'`]((?:select|insert|delete|update|with)\s+[^"'`]+)["'`]""", text
     ):
+        if m.start() in bound_literals:
+            continue
         yield from sql_access(m[1], src(m.start()))
     for m in re.finditer(
         r"(?i)\bprisma\.(\w+)\.(find\w*|count|create\w*|delete\w*|update\w*|upsert)\(",
@@ -877,6 +859,8 @@ def other_facts(text, path):
             if named_entity
             else model
         )
+        if jvm and (schema_name := re.search(r'\bschema\s*=\s*"([\w-]+)"', table)):
+            table_name = schema_name[1] + "." + table_name
         end = headers[i + 1].start() if i + 1 < len(headers) else len(text)
         block = text[header.end() : end]
         fields = {}
@@ -899,6 +883,13 @@ def other_facts(text, path):
             src(start),
             name=table_name,
             model=model,
+            **(
+                {
+                    "qualified": namespace(text) + model,
+                    "alias": named_entity[1] if named_entity else model,
+                }
+                if jvm else {}
+            ),
             implicit=not named_table,
             links=annotated_links(block, ext),
             fields=fields,
@@ -916,7 +907,9 @@ def other_facts(text, path):
 
 
 def extract(path, text):
-    if path.name in DESCRIPTORS:
+    if path.suffix in DOCUMENT_ADAPTERS:
+        facts = DOCUMENT_ADAPTERS[path.suffix](path, text)
+    elif path.name in DESCRIPTORS:
         facts = descriptor_facts(path, text)
     elif path.suffix in VIEWS:
         facts = view_facts(path, text)

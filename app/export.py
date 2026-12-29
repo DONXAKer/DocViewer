@@ -1,6 +1,5 @@
 import html
 import io
-import json
 import re
 import zipfile
 from hashlib import sha256
@@ -10,6 +9,7 @@ from .analysis_data import report_text
 from .catalog import explore
 from .definitions import difference_report
 from .format import VERSION, manifest, tag_files, versioned
+from .snapshot import encode, split
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "web/dist"
@@ -56,7 +56,7 @@ def offline(model):
             f'<meta name="docviewer-schema-version" content="{model["schema_version"]}"></head>',
         )
     )
-    data = json.dumps(model, ensure_ascii=False).replace("<", r"\u003c")
+    data = encode(model)
     js = (DIST / "app.js").read_text(encoding="utf-8").replace("</script", r"<\/script")
     css = (DIST / "index.css").read_text(encoding="utf-8")
     page = re.sub(
@@ -67,6 +67,11 @@ def offline(model):
         "</body>",
         f'<script type="application/json" id="snapshot">{data}</script><script>{js}</script></body>',
     )
+
+
+def modular(model):
+    index, files = split(model)
+    return {"DocViewer.html": offline(index), **files}
 
 
 def zipped(files):
@@ -172,7 +177,9 @@ def markdown(model):
         if internals := n.get("internals"):
             lines.extend(["", "## Внутренняя карта", ""])
             names = {
-                item["id"]: item.get("name") or item.get("endpoint") or item.get("symbol", item["id"])
+                item["id"]: item.get("name")
+                or item.get("endpoint")
+                or item.get("symbol", item["id"])
                 for key in ("inputs", "operations", "outputs", "modules", "domains")
                 for item in internals.get(key, [])
             }
@@ -188,9 +195,15 @@ def markdown(model):
                     continue
                 lines.extend(["", "### " + title, ""])
                 for item in values:
-                    detail = [item.get("kind", ""), item.get("status", ""), item.get("layer", "")]
+                    detail = [
+                        item.get("kind", ""),
+                        item.get("status", ""),
+                        item.get("layer", ""),
+                    ]
                     if item.get("domain"):
-                        detail.append("домен " + names.get(item["domain"], item["domain"]))
+                        detail.append(
+                            "домен " + names.get(item["domain"], item["domain"])
+                        )
                     if item.get("paths"):
                         detail.append("пути " + ", ".join(item["paths"]))
                     if item.get("evidence"):
@@ -213,7 +226,9 @@ def markdown(model):
                         "- "
                         + html.escape(names.get(edge["from"], edge["from"]))
                         + " → "
-                        + html.escape(names.get(edge["to"], edge["to"] or "не установлена"))
+                        + html.escape(
+                            names.get(edge["to"], edge["to"] or "не установлена")
+                        )
                         + " · "
                         + html.escape(" · ".join(filter(None, detail)))
                     )

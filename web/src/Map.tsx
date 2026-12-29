@@ -17,7 +17,8 @@ import {
   EdgeLabelRenderer,
   type EdgeProps,
 } from "@xyflow/react";
-import dagre from "dagre";
+import { arrange, type LayoutRequest, type Placement } from "./layout";
+import LayoutWorker from "./layout.worker?worker&inline";
 import {
   schemaProgress,
   edgeKey,
@@ -226,27 +227,25 @@ function Board({
   const storage = "docviewer:v1:" + view;
   const [nodes, setNodes, onNodesChange] = useNodesState<Box>([]);
   const [edges, setEdges] = useState<Edge[]>([]);
-  const key = useMemo(() => JSON.stringify(model), [model]);
+  // Detail chunks do not affect node geometry or labels.
+  const key = useMemo(() => JSON.stringify([
+    model.nodes.map(({ internals, markdown, ...node }) => node),
+    model.edges,
+  ]), [model]);
   useEffect(() => {
     const vertical = !view.startsWith("er:");
-    const g = new dagre.graphlib.Graph()
-      .setGraph({
-        rankdir: vertical ? "TB" : "LR",
-        nodesep: 40,
-        ranksep: vertical ? 80 : 172,
-        marginx: 20,
-        marginy: 20,
-      })
-      .setDefaultEdgeLabel(() => ({}));
-    for (const n of model.nodes)
-      g.setNode(n.id, {
+    const request: LayoutRequest = {
+      vertical,
+      nodes: model.nodes.map((n) => ({
+        id: n.id,
         width: n.kind === "table" ? 318 : 208,
         height: 64 + (n.fields?.length || 0) * 31,
-      });
+      })),
+      edges: model.edges.map((e) => [e.source, e.target]),
+    };
     const grouped = new Map<string, Edge>();
     const bundles = new Map<string, Edge[]>();
     for (const e of model.edges) {
-      g.setEdge(e.source, e.target);
       const pair = JSON.stringify([e.source, e.target]);
       const er = e.kind === "er";
       const logical = !!e.relationType;
@@ -296,39 +295,60 @@ function Board({
       group.forEach((e, i) => {
         e.data = { offset: (i - (group.length - 1) / 2) * 28 };
       });
-    dagre.layout(g);
-    if (vertical) {
-      let lane = 10;
-      for (const edge of grouped.values()) {
-        if (g.node(edge.source).y >= g.node(edge.target).y) {
-          edge.type = "feedback";
-          edge.data = { lane };
-          lane -= 32;
+    let timer: number | undefined;
+    let worker: Worker | undefined;
+    function applyLayout(placed: Map<string, Placement>) {
+      if (vertical) {
+        let lane = 10;
+        for (const edge of grouped.values()) {
+          if (placed.get(edge.source)!.y >= placed.get(edge.target)!.y) {
+            edge.type = "feedback";
+            edge.data = { lane };
+            lane -= 32;
+          }
         }
       }
+      let positions: Record<string, { x: number; y: number }> = {};
+      try {
+        positions = JSON.parse(localStorage.getItem(storage) || "{}");
+      } catch {}
+      setNodes(
+        model.nodes.map((item) => {
+          const n = placed.get(item.id)!;
+          return {
+            id: item.id,
+            type: "box",
+            data: { item, active: false, vertical },
+            position: positions[item.id] || {
+              x: n.x - n.width / 2,
+              y: n.y - n.height / 2,
+            },
+            style: { width: n.width },
+          };
+        }),
+      );
+      setEdges([...grouped.values()]);
+      timer = window.setTimeout(() => fitView({ padding: 0.1, maxZoom: 1.15 }), 70);
     }
-    let positions: Record<string, { x: number; y: number }> = {};
-    try {
-      positions = JSON.parse(localStorage.getItem(storage) || "{}");
-    } catch {}
-    setNodes(
-      model.nodes.map((item) => {
-        const n = g.node(item.id);
-        return {
-          id: item.id,
-          type: "box",
-          data: { item, active: false, vertical },
-          position: positions[item.id] || {
-            x: n.x - n.width / 2,
-            y: n.y - n.height / 2,
-          },
-          style: { width: n.width },
+    if (request.nodes.length > 150 && typeof Worker !== "undefined") {
+      setNodes([]);
+      setEdges([]);
+      try {
+        worker = new LayoutWorker();
+        worker.onmessage = ({ data }) => applyLayout(data);
+        worker.onerror = (error) => {
+          error.preventDefault();
+          applyLayout(arrange(request));
         };
-      }),
-    );
-    setEdges([...grouped.values()]);
-    const t = setTimeout(() => fitView({ padding: 0.1, maxZoom: 1.15 }), 70);
-    return () => clearTimeout(t);
+        worker.postMessage(request);
+      } catch {
+        applyLayout(arrange(request));
+      }
+    } else applyLayout(arrange(request));
+    return () => {
+      worker?.terminate();
+      window.clearTimeout(timer);
+    };
   }, [key, layout, storage]);
   const selected = edges.find((e) => e.id === selectedEdge);
   const highlighted = selected
@@ -370,6 +390,7 @@ function Board({
   return (
     <div className="board">
       <ReactFlow<Box>
+        onlyRenderVisibleElements={shown.length > 150}
         nodes={shown}
         edges={highlighted}
         onEdgeClick={(_, e) => pickEdge(e.id)}

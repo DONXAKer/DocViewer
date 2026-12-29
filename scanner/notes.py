@@ -1,11 +1,12 @@
 """Only explicit, per-field overrides survive regeneration."""
 
 import re
+import zipfile
 from pathlib import PurePosixPath
 
 import yaml
 
-from app.catalog import read_service, unpack
+from app.catalog import LIMIT, read_service
 from app.format import require_version
 
 from .common import load, yml
@@ -29,12 +30,21 @@ def manual_changes(out, before, after):
             raise ValueError(
                 f"{out / name} — файлы изменены вручную. Сохраните копию или задайте --output"
             )
-    original = unpack([("viewer-import.zip", (out / "viewer-import.zip").read_bytes())])
+    # Compare only edited members, even when the project exceeds the upload limit.
+    original = {}
+    try:
+        with zipfile.ZipFile(out / "viewer-import.zip") as archive:
+            for name in changed:
+                path = PurePosixPath(name).relative_to("services")
+                member = archive.getinfo(str(path))
+                if member.file_size > LIMIT:
+                    raise ValueError(f"{name} — файл превышает лимит сверки 8 МиБ")
+                original[path] = archive.read(member).decode("utf-8-sig")
+    except (zipfile.BadZipFile, KeyError, RuntimeError) as exc:
+        raise ValueError("Не удалось прочитать исходное описание в ZIP") from exc
     edits = {}
     for name in changed:
         path = PurePosixPath(name).relative_to("services")
-        if path not in original:
-            raise ValueError(f"{name} — отсутствует в ZIP")
         current = (out / name).read_text(encoding="utf-8")
         read_service(current, name)
         old, new = yaml.safe_load(original[path]), yaml.safe_load(current)

@@ -1,14 +1,16 @@
 import re
 from collections import defaultdict
 
+from .adapters import DOCUMENT_ADAPTERS, project_facts
 from .code import LANGS, QUOTED, extract, parser
 from .common import SECRET, address, clean, digest, dump, load, save, slug, yml
 from .discovery import KAFKA_BROKERS, discover, files, identity, scan_config
 from .enterprise import DESCRIPTORS, VIEWS, resolve_servlets
-from .internals import build_internals
+from .model_bindings import resolve_accesses
 from .proxy import proxy_rewrite_target, proxy_routes, proxy_target
 from .review import Review
 from .schema import migration, schema, sqlglot
+from .service_analysis import analyze_services
 
 ENGINES = {
     "postgres": "PostgreSQL",
@@ -123,6 +125,7 @@ def analyze(root, out, home, state, args, warnings):
     cache = {}
     services = {}
     aliases = defaultdict(set)
+    copies = defaultdict(list)
     hits = 0
     try:
         from rich.progress import track
@@ -143,7 +146,7 @@ def analyze(root, out, home, state, args, warnings):
             groups.items(), description="Анализ проектов", disable=args.non_interactive
         )
     ):
-        shared_facts = []
+        shared_facts = list(project_facts(path, group))
         for p, t in group.items():
             if progress:
                 progress("Анализ файлов", str(p), done, total)
@@ -160,13 +163,14 @@ def analyze(root, out, home, state, args, warnings):
                 continue
             if p.name not in DESCRIPTORS and p.suffix not in LANGS.keys() | VIEWS | {
                 ".py",
+                *DOCUMENT_ADAPTERS,
                 ".proto",
                 ".prisma",
             }:
                 continue
             stamp = digest(
                 [
-                    "v19",
+                    "v23",
                     t,
                     bool(parser(p.suffix)) if p.suffix in LANGS else False,
                     bool(sqlglot),
@@ -184,6 +188,13 @@ def analyze(root, out, home, state, args, warnings):
                     continue
             cache[str(p)] = {"hash": stamp, "facts": rows}
             shared_facts.extend(rows)
+        source_hashes = sorted(
+            (str(p.relative_to(path)), cache[str(p)]["hash"])
+            for p in group
+            if str(p) in cache and p.suffix in LANGS.keys() | {".py"}
+        )
+        if source_hashes:
+            copies[digest(source_hashes)].append(str(path))
         shared_facts = resolve_servlets(shared_facts)
         bases = {
             f["value"].strip("/") for f in shared_facts if f["kind"] == "rest_base"
@@ -226,6 +237,7 @@ def analyze(root, out, home, state, args, warnings):
             dbschema = schema(
                 group, [f for f in facts if f["kind"] == "orm"], warnings, ns
             )
+            facts = resolve_accesses(facts)
             readme = group.get(path / "README.md", "")
             title = next(
                 (
@@ -238,6 +250,16 @@ def analyze(root, out, home, state, args, warnings):
             services[sid] = {
                 "path": path,
                 "group": group,
+                "parsers": [
+                    bool(sqlglot),
+                    sorted(
+                        {
+                            p.suffix
+                            for p in group
+                            if p.suffix in LANGS and parser(p.suffix)
+                        }
+                    ),
+                ],
                 "env_sources": {k: str(config_path) for k in env},
                 "cfg": cfg,
                 "facts": facts,
@@ -250,6 +272,9 @@ def analyze(root, out, home, state, args, warnings):
                     "description": title,
                 },
             }
+    for paths in copies.values():
+        if len(paths) > 1:
+            warnings.append("Совпадают исходники приложений · " + ", ".join(paths))
     # Compose also names services that only specify image: (no build context).
     # Resolve exact container names against the discovered apps, never by prefix.
     known = {name: set(ids) for name, ids in aliases.items()}
@@ -276,6 +301,9 @@ def analyze(root, out, home, state, args, warnings):
             dbowners,
             cfgs,
         )
+    analyze_services(
+        services, state, args.incremental, progress, getattr(args, "workers", None)
+    )
     for db, owners in dbowners.items():
         if len(owners) > 1:
             report = {
@@ -400,7 +428,6 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
     messages = {"publish": [], "consume": []}
     accesses = defaultdict(set)
     cache_ops = set()
-    models = {f["model"].lower(): f["name"] for f in facts if f["kind"] == "orm"}
     groups = defaultdict(list)
     rewrites = []
     proxies = proxy_routes(s["group"], rewrites=rewrites)
@@ -409,7 +436,7 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
     components = defaultdict(set)
     for f in facts:
         kind = f["kind"]
-        if kind in {"view", "bean", "ejb", "servlet", "persistence"}:
+        if kind in {"view", "bean", "ejb", "servlet", "persistence", "contract"}:
             components[kind].add(f["value"])
             record(kind, f["value"], f["source"])
             continue
@@ -422,12 +449,12 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
             }
             spec.setdefault("schedules", []).append(task)
             record(kind, task, f["source"])
-        elif kind == "telegram":
+        elif kind in {"integration", "telegram"}:
             link = {
-                "external": "telegram",
-                "protocol": "Telegram Bot API",
+                "external": f["resource"],
+                "protocol": f["protocol"],
                 "endpoint": f["value"],
-                "direction": f["direction"],
+                "direction": f.get("direction", "out"),
             }
             if link not in links:
                 links.append(link)
@@ -527,7 +554,7 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
                     key = "contract:" + contract
             groups[kind, key].append(f)
         elif kind in ("access", "model_access"):
-            name = f["name"] if kind == "access" else models.get(f["name"].lower())
+            name = f["name"] if kind == "access" else None
             if name:
                 full = db.full(name)
                 if not full.rsplit(".", 1)[-1].strip():
@@ -591,7 +618,9 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
                 route = clean(f["route"].split("?")[0])
                 link = dict(
                     **target,
-                    protocol="REST" if f["method"] != "HTTP" else "HTTP",
+                    protocol=f.get(
+                        "protocol", "REST" if f["method"] != "HTTP" else "HTTP"
+                    ),
                     endpoint=(f["method"] + " " + route).strip(),
                 )
                 if re.fullmatch(r"(?:localhost|127\.0\.0\.1):\d+", key) and internal:
@@ -755,7 +784,6 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
             )
             or ""
         )
-    build_internals(s["group"], s["path"], facts, spec, db)
     modules = defaultdict(set)
     for f in facts:
         if f["kind"] == "endpoint":
@@ -772,7 +800,7 @@ def assemble(sid, s, services, aliases, review, warnings, evidence, dbowners, cf
     sections = {
         "Каталог приложения": [prefix],
         "Технологии": list(spec["technology"].values()),
-        "API и контракты": s["api"],
+        "API и контракты": [*s["api"], *sorted(components["contract"])],
         "Модули и домены": module_rows,
         "Представления и действия JSF": sorted(components["view"]),
         "Управляемые бины JSF и CDI": sorted(components["bean"]),

@@ -24,10 +24,15 @@ def run(argv=None):
     )
     cli.add_argument("--base-url")
     cli.add_argument("--model")
+    cli.add_argument(
+        "--workers",
+        type=int,
+        choices=range(1, 17),
+        help="Число процессов анализа сервисов",
+    )
     for flag in (
         "no-ai",
         "non-interactive",
-        "incremental",
         "review",
         "open",
         "recursive",
@@ -39,6 +44,9 @@ def run(argv=None):
             if flag == "recursive"
             else None,
         )
+    cli.add_argument(
+        "--incremental", action=argparse.BooleanOptionalAction, default=True
+    )
     args = cli.parse_args(argv)
     if args.db_schema is not None:
         import re

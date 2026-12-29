@@ -75,7 +75,7 @@ def unpack(uploads):
     return files
 
 
-def catalog(docs):
+def catalog(docs, *, validated=None):
     nodes, edges, warnings = {}, {}, []
     definitions = defaultdict(list)
     migration_links = set()
@@ -93,7 +93,9 @@ def catalog(docs):
         edges[json.dumps(item, sort_keys=True)] = item
 
     for key, files in sorted(docs.items()):
-        s = read_service(files["service.yaml"], key + "/service.yaml")
+        s = (validated or {}).get(key) or read_service(
+            files["service.yaml"], key + "/service.yaml"
+        )
         versions.add(s.schema_version)
         internals = getattr(s, "internals", None)
         if internals:

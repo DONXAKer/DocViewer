@@ -106,7 +106,12 @@ def dump(obj):
 
 
 def yml(obj):
-    return yaml.safe_dump(obj, allow_unicode=True, sort_keys=False)
+    return yaml.dump(
+        obj,
+        Dumper=getattr(yaml, "CSafeDumper", yaml.SafeDumper),
+        allow_unicode=True,
+        sort_keys=False,
+    )
 
 
 def save(path: Path, text):

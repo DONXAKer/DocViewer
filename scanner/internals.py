@@ -1,5 +1,4 @@
 import ast
-import json
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -48,7 +47,7 @@ ROOT_PARTS = {
     "app",
     "source",
 }
-EXECUTION_KINDS = {"endpoint", "schedule", "telegram", "topic", "queue", "access", "model_access", "cache", "call", "file", "cli", "websocket"}
+EXECUTION_KINDS = {"integration", "endpoint", "schedule", "telegram", "topic", "queue", "access", "model_access", "cache", "call", "file", "cli", "websocket"}
 
 
 def local_id(prefix, value):
@@ -214,11 +213,18 @@ def definition_index(group, service_path):
     return definitions, parsed
 
 
+def by_file(definitions):
+    index = defaultdict(list)
+    for item in definitions:
+        index[item["file"]].append(item)
+    return index
+
+
 def operation_for(definitions, path, line):
     candidates = [
         item
-        for item in definitions
-        if item["file"] == path and item["start"] <= line <= item["end"]
+        for item in definitions[path]
+        if item["start"] <= line <= item["end"]
     ]
     return min(candidates, key=lambda item: item["end"] - item["start"], default=None)
 
@@ -409,6 +415,7 @@ def resolve_calls(definitions, parsed, group, outputs=None, dbschema=None):
     for definition in definitions:
         by_name[definition["name"]].append(definition)
         by_class[definition["class"], definition["name"]].append(definition)
+    locations = by_file(definitions)
     hierarchy = class_parents(group)
 
     def inherited(class_name, name, seen=None):
@@ -425,11 +432,15 @@ def resolve_calls(definitions, parsed, group, outputs=None, dbschema=None):
             for item in inherited(parent, name, seen)
         ]
 
+    children = defaultdict(list)
+    for child, parents in hierarchy.items():
+        for parent in parents:
+            children[parent].append(child)
+
     def implementations(receiver, name):
         methods = [
             (item, class_name)
-            for class_name, parents in hierarchy.items()
-            if receiver in parents
+            for class_name in children[receiver]
             for item in inherited(class_name, name)
         ]
         return list({(item["id"], class_name): (item, class_name) for item, class_name in methods}.values())
@@ -439,7 +450,7 @@ def resolve_calls(definitions, parsed, group, outputs=None, dbschema=None):
     for path, tree in parsed.items():
         text = group[path]
         for line, receiver, name, argc in call_sites(path, text, tree, path.suffix):
-            source = operation_for(definitions, path, line)
+            source = operation_for(locations, path, line)
             if not source:
                 continue
             candidates = by_name[name]
@@ -607,6 +618,7 @@ def fact_edges(facts, definitions, spec, dbschema):
     inputs = {}
     outputs = {}
     edges = []
+    locations = by_file(definitions)
     databases = {}
     for database in spec.get("databases", []):
         for table in database.get("tables", []):
@@ -617,7 +629,7 @@ def fact_edges(facts, definitions, spec, dbschema):
             continue
         path = Path(fact["source"].split(":", 1)[0])
         line = source_line(fact)
-        operation = operation_for(definitions, path, line)
+        operation = operation_for(locations, path, line)
         source = operation["id"] if operation else None
         kind = fact["kind"]
         edge_type = ""
@@ -740,6 +752,10 @@ def fact_edges(facts, definitions, spec, dbschema):
                     evidence=[],
                 )
                 edge_type = "publishes"
+            elif kind == "integration":
+                identity = fact["resource"] + ":" + fact["value"]
+                uid = add_output(outputs, "external", identity, name=fact["protocol"] + " " + fact["value"], resource="external:" + fact["resource"], evidence=[])
+                edge_type = "calls"
             elif kind == "telegram":
                 uid = add_output(outputs, "telegram", "telegram:output", name=fact["value"], evidence=[])
                 edge_type = "calls"
@@ -910,7 +926,11 @@ def restore_internals(files, old, notes=None):
             continue
         sid = "service:" + path.split("/", 1)[0]
         old = previous.get(sid)
-        if not old:
+        if not old or not (
+            old.get("rules")
+            or any(item.get("status") == "manual" for key in ("domains", "modules", "operations", "edges") for item in old.get(key, []))
+            or any(item.get("description") for item in old.get("operations", []))
+        ):
             continue
         spec = yaml.safe_load(text) or {}
         current = spec.get("internals") or {
@@ -972,15 +992,16 @@ def merge_manual(current, old):
                     "reason": "Модуль или его пути удалены; решение не перенесено автоматически",
                 }
             )
+    prior = {item["id"]: item for item in old.get("operations", [])}
     for operation in operations.values():
-        old_operation = next(
-            (item for item in old.get("operations", []) if item["id"] == operation["id"]),
-            None,
-        )
-        if old_operation and old_operation.get("status") == "manual":
-            if old_operation.get("module") in modules:
-                operation["module"] = old_operation["module"]
-                operation["status"] = "manual"
+        old_operation = prior.get(operation["id"])
+        if (
+            old_operation
+            and old_operation.get("status") == "manual"
+            and old_operation.get("module") in modules
+        ):
+            operation["module"] = old_operation["module"]
+            operation["status"] = "manual"
         if old_operation and old_operation.get("description"):
             operation["description"] = old_operation["description"]
     for key, edge in old_edges.items():

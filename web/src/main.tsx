@@ -46,6 +46,7 @@ import {
   byId,
   walk,
 } from "./model";
+import { openSnapshot, type SnapshotSource } from "./snapshot";
 import "./style.css";
 
 const snapshot = document.getElementById("snapshot");
@@ -169,7 +170,7 @@ type Project = {
   revision: number;
 };
 type Directory = { path: string; parent: string | null; children: string[] };
-function App() {
+function App({ source }: { source?: SnapshotSource }) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [project, setProject] = useState("");
   const jobs = useJobs(offline ? "" : project, api);
@@ -289,7 +290,7 @@ function App() {
   }
 
   const [model, setModel] = useState<Model>(() =>
-    snapshot ? JSON.parse(snapshot.textContent!) : empty,
+    source?.model ?? empty,
   );
   const [id, select] = useState(readHash);
   const navigation = React.useRef(id);
@@ -339,7 +340,25 @@ function App() {
   });
   const [left, setLeft] = useState(innerWidth > 740);
   const [loading, setLoading] = useState(!offline);
-  const index = byId(model);
+  const index = React.useMemo(() => byId(model), [model]);
+  const detailId = mode === "er" ? anchor : index.get(id)?.db || id;
+  const [detailStatus, setDetailStatus] = useState("");
+  useEffect(() => {
+    let active = true;
+    const pending = source?.details(detailId);
+    setDetailStatus(pending ? "Загрузка деталей…" : "");
+    pending?.then((details) => {
+      if (!active) return;
+      setModel((previous) => ({
+        ...previous,
+        nodes: previous.nodes.map((node) => details[node.id] ? { ...node, ...details[node.id] } : node),
+      }));
+      setDetailStatus("");
+    }).catch((err) => {
+      if (active) setDetailStatus(String(err));
+    });
+    return () => { active = false; };
+  }, [source, detailId]);
   const current = index.get(id);
   const analysisJob = jobs.items.find(
     (j) => j.object_id === id && !!j.description === (dialog === "describe"),
@@ -502,8 +521,9 @@ function App() {
   const matches = model.nodes.filter(
     (n) =>
       (!kind || n.kind === kind) &&
-      [
+      (!query || [
         n.name,
+        ...(n.internals?.operations.map((op) => op.name) ?? source?.terms(n.id) ?? []),
         n.id,
         ...(n.aliases || []),
         n.domain,
@@ -518,7 +538,7 @@ function App() {
       ]
         .join(" ")
         .toLowerCase()
-        .includes(query.toLowerCase()),
+        .includes(query.toLowerCase())),
   );
   const list = kind || query ? matches : services;
   function catalogRow(n: Item) {
@@ -692,6 +712,7 @@ function App() {
           {offline ? "Снимок" : demo ? "Демо" : "Редакция " + model.revision} ·
           Формат v{model.schema_version ?? 1}
         </span>
+        {detailStatus && <span role="status">{detailStatus}</span>}
         {!offline && (
           <UpdateStatus
             project={project}
@@ -811,7 +832,8 @@ function App() {
             <div className="search">
               <Search size={16} />
               <input
-                placeholder="Сервис, таблица, поле"
+                placeholder="Поиск по карте"
+                aria-label="Сервис, операция, таблица или поле"
                 value={query}
                 onChange={(e) => search(e.target.value)}
               />
@@ -1852,6 +1874,7 @@ function App() {
                 )}
                 {Object.entries({
                   html: "Автономный HTML",
+                  modular: "HTML с подгрузкой деталей · ZIP",
                   markdown: "Markdown + Mermaid · ZIP",
                   json: "Модель JSON",
                 }).map(([fmt, name]) => (
@@ -1878,4 +1901,11 @@ function App() {
     </>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+const container = document.getElementById("root")!;
+const root = createRoot(container);
+if (snapshot) {
+  root.render(<p role="status">Открываем карту…</p>);
+  openSnapshot(snapshot)
+    .then((source) => root.render(<App source={source} />))
+    .catch(() => root.render(<p role="alert">Не удалось прочитать снимок. Проверьте файл и версию браузера.</p>));
+} else root.render(<App />);

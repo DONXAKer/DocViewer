@@ -11,11 +11,20 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from . import investigation, internal_editor, projects, schema_choices, service_editor
+from . import internal_editor, investigation, projects, schema_choices, service_editor
 from .analysis_data import artifacts
 from .build_info import LOADED, installed
 from .catalog import LIMIT, catalog, explore, merge, unpack
-from .export import DIST, ROOT, import_archive, markdown, offline, scope, zipped
+from .export import (
+    DIST,
+    ROOT,
+    import_archive,
+    markdown,
+    modular,
+    offline,
+    scope,
+    zipped,
+)
 from .format import LEGACY_VERSION, VERSION, manifest, tag_files, versioned
 from .importers.v1 import Service
 from .importers.v2 import Service as ServiceV2
@@ -281,7 +290,7 @@ def demo():
 
 @app.get("/api/export/{fmt}")
 def export(
-    fmt: Literal["html", "json", "markdown", "zip", "project"],
+    fmt: Literal["html", "modular", "json", "markdown", "zip", "project"],
     service: str = "",
     project: str = "",
     revision: int | None = None,
@@ -346,6 +355,8 @@ def export(
             }
     except KeyError:
         raise HTTPException(404, "Сервис не найден")
+    if fmt == "modular":
+        return download(zipped(modular(model)), "DocViewer-offline.zip")
     if fmt == "html":
         return download(offline(model), "architecture.html", "text/html")
     if fmt == "markdown":
